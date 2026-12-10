@@ -32,4 +32,4 @@ use the editor.
 ## Project rules
 - Gemini is called from the browser with the user's own keys (stored in localStorage) so they can rotate accounts; do not move it to the Lovable gateway without asking.
 - Signal logic lives in src/lib/engine.ts; finalDecision is the single 90% gate, covered by src/test/engine.test.ts.
-- Market candles come from Binance public klines (BTCUSDT as Crypto IDX reference) because Binomo has no public feed.
+- Candles are read from the pixels of the shared Binomo screen (src/lib/screenReader.ts); no external price feed, the user only wants the real Binomo chart.

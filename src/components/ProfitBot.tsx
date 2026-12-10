@@ -4,26 +4,14 @@ import { analyze, finalDecision, ENTRY_THRESHOLD, type Analysis, type Direction 
 import { ema, type Candle } from "@/lib/indicators";
 import { askGemini, type AiResult } from "@/lib/gemini";
 import { playSignal } from "@/lib/sound";
+import { DEFAULT_CROP, grabFrame, readCandles, type Crop } from "@/lib/screenReader";
 
-const PAIRS: Record<string, string> = { "Crypto IDX": "BTCUSDT", "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT", "EUR/USD": "EURUSDT" };
 const EXP = { "1m": 1, "3m": 3, "5m": 5 } as const;
 type Exp = keyof typeof EXP;
 type Tab = "senal" | "grafico" | "ia" | "hist" | "config";
 type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss" };
-type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number };
-const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD };
-
-async function fetchCandles(symbol: string): Promise<Candle[]> {
-  for (const host of ["https://data-api.binance.vision", "https://api.binance.com"]) {
-    try {
-      const r = await fetch(`${host}/api/v3/klines?symbol=${symbol}&interval=1m&limit=120`);
-      if (!r.ok) continue;
-      const rows: [string, string, string, string, string, string][] = await r.json();
-      return rows.map((k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
-    } catch { /* try next host */ }
-  }
-  throw new Error("Sin datos de mercado");
-}
+type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number; crop: Crop };
+const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP };
 
 function useLocal<T>(key: string, init: T) {
   const [v, setV] = useState<T>(init);
@@ -47,7 +35,7 @@ function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
     const css = getComputedStyle(cv);
     const up = css.getPropertyValue("--bull").trim() || "#2f6", dn = css.getPropertyValue("--bear").trim() || "#f45", gold = css.getPropertyValue("--gold").trim() || "#fc3";
     g.strokeStyle = "rgba(255,255,255,.05)";
-    for (let k = 0; k < 5; k++) { const yy = 6 + (k * (H - 14)) / 4; g.beginPath(); g.moveTo(0, yy); g.lineTo(W - padR, yy); g.stroke(); g.fillStyle = "rgba(255,255,255,.4)"; g.font = "9px Rajdhani"; g.fillText((max - (k * span) / 4).toFixed(span < 1 ? 5 : 1), W - padR + 3, yy + 3); }
+    for (let k = 0; k < 5; k++) { const yy = 6 + (k * (H - 14)) / 4; g.beginPath(); g.moveTo(0, yy); g.lineTo(W - padR, yy); g.stroke(); g.fillStyle = "rgba(255,255,255,.4)"; g.font = "9px Rajdhani";  }
     view.forEach((c, i) => {
       const x = i * cw + cw / 2, col = c.c >= c.o ? up : dn;
       g.strokeStyle = col; g.fillStyle = col; g.beginPath(); g.moveTo(x, y(c.h)); g.lineTo(x, y(c.l)); g.stroke();
@@ -75,7 +63,7 @@ export function ProfitBot() {
   const [cfg, setCfg] = useLocal<Cfg>("pb-cfg", DEF);
   const [hist, setHist] = useLocal<{ items: Hist[] }>("pb-hist", { items: [] });
   const [tab, setTab] = useState<Tab>("senal");
-  const [pair, setPair] = useState("Crypto IDX");
+  const pair = "Crypto IDX";
   const [exp, setExp] = useState<Exp>("1m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [eng, setEng] = useState<Analysis | null>(null);
@@ -92,15 +80,18 @@ export function ProfitBot() {
 
   const decision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
 
+  // Reads the real Binomo chart from the shared screen every 2 s.
   useEffect(() => {
-    let alive = true;
-    const run = async () => {
-      try { const c = await fetchCandles(PAIRS[pair] ?? "BTCUSDT"); if (!alive) return; setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold)); setErr(""); }
-      catch (e) { if (alive) setErr(e instanceof Error ? e.message : "Error"); }
-    };
-    void run(); const id = setInterval(run, 5000);
-    return () => { alive = false; clearInterval(id); };
-  }, [pair, exp, cfg.threshold]);
+    if (!sharing) { setCandles([]); setEng(null); return; }
+    const id = setInterval(() => {
+      const v = video.current; if (!v) return;
+      const f = grabFrame(v, cfg.crop ?? DEFAULT_CROP); if (!f) return;
+      const c = readCandles(f);
+      if (c.length < 40) { setErr(`Leo ${c.length} velas en pantalla: alejá el zoom del gráfico de Binomo o ajustá el recorte en Config (mínimo 40).`); setCandles(c); setEng(null); return; }
+      setErr(""); setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold));
+    }, 2000);
+    return () => clearInterval(id);
+  }, [sharing, exp, cfg.threshold, cfg.crop]);
 
   const runAi = useCallback(async () => {
     if (!cfg.keys.length || aiBusy) return;
@@ -162,12 +153,13 @@ export function ProfitBot() {
         <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
       </header>
       <div className="pb-bar">
-        <select value={pair} onChange={(e) => setPair(e.target.value)}>{Object.keys(PAIRS).map((p) => <option key={p}>{p}</option>)}</select>
+        <button className={`pb-chip live ${sharing ? "on" : ""}`} onClick={share}>{sharing ? "● Binomo en vivo" : "◉ Conectar Binomo"}</button>
         {(Object.keys(EXP) as Exp[]).map((k) => <button key={k} className={`pb-chip ${exp === k ? "on" : ""}`} onClick={() => setExp(k)}>{k}</button>)}
       </div>
 
       <main className="pb-body">
         {tab === "senal" && <>
+          {!sharing && <div className="pb-card wait"><b>Conectá la pantalla de Binomo</b><p>Tocá "Conectar Binomo" y elegí la pestaña donde tenés abierto Crypto IDX. El bot lee las velas reales de tu gráfico.</p></div>}
           <Chart candles={candles} a={eng} />
           <div className={`pb-signal ${dirCls}`}>
             <div>
@@ -182,7 +174,7 @@ export function ProfitBot() {
             <button className="pb-btn ghost" onClick={() => setExplain(true)}>Consultar</button>
             <button className="pb-btn" disabled={!cfg.keys.length || aiBusy} onClick={runAi}>{aiBusy ? "Analizando…" : "Analizar con IA"}</button>
           </div>
-          <div className="pb-stats"><span>Aciertos<b>{wins + losses ? Math.round((wins / (wins + losses)) * 100) : 0}%</b></span><span>Señales<b>{hist.items.length}</b></span><span>Precio<b>{eng?.price.toFixed(2) ?? "—"}</b></span></div>
+          <div className="pb-stats"><span>Aciertos<b>{wins + losses ? Math.round((wins / (wins + losses)) * 100) : 0}%</b></span><span>Señales<b>{hist.items.length}</b></span><span>Velas leídas<b>{candles.length}</b></span></div>
         </>}
 
         {tab === "grafico" && <>
@@ -198,7 +190,7 @@ export function ProfitBot() {
         </>}
 
         {tab === "hist" && <ul className="pb-list">{hist.items.length === 0 && <li className="wait"><span>Todavía no hubo entradas ≥ {cfg.threshold}%.</span></li>}
-          {hist.items.map((h, i) => <li key={h.t} className={h.dir === "COMPRA" ? "bull" : "bear"}><b>{h.dir} {h.pair} {h.exp} · {h.conf}%</b><span>{new Date(h.t).toLocaleTimeString()} @ {h.price.toFixed(2)}
+          {hist.items.map((h, i) => <li key={h.t} className={h.dir === "COMPRA" ? "bull" : "bear"}><b>{h.dir} {h.pair} {h.exp} · {h.conf}%</b><span>{new Date(h.t).toLocaleTimeString()}
             <button className={`pb-mini ${h.res === "win" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "win" }; setHist({ items: it }); }}>✓</button>
             <button className={`pb-mini ${h.res === "loss" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "loss" }; setHist({ items: it }); }}>✗</button></span></li>)}</ul>}
 
@@ -210,6 +202,9 @@ export function ProfitBot() {
           <div className="pb-row"><input type="password" placeholder="Pegá una clave AIza…" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
             <button className="pb-btn" onClick={() => { if (keyDraft.trim()) { setCfg({ ...cfg, keys: [...cfg.keys, keyDraft.trim()] }); setKeyDraft(""); } }}>Agregar</button></div>
           <p className="pb-note">Si una cuenta se queda sin crédito, el bot pasa sola a la siguiente. Las claves quedan guardadas solo en este navegador.</p>
+          <label>Recorte del gráfico de Binomo (%)</label>
+          <div className="pb-row">{(["left", "right", "top", "bottom"] as const).map((k) => <input key={k} type="number" min={0} max={45} title={k} value={(cfg.crop ?? DEFAULT_CROP)[k]} onChange={(e) => setCfg({ ...cfg, crop: { ...(cfg.crop ?? DEFAULT_CROP), [k]: +e.target.value } })} />)}</div>
+          <p className="pb-note">Izq · Der · Arriba · Abajo. Recortá para que solo queden las velas (sin botones Arriba/Abajo ni la escala de precios).</p>
           <label>Modelo</label><input value={cfg.model} onChange={(e) => setCfg({ ...cfg, model: e.target.value })} />
           <label>Seguridad mínima para entrar: {cfg.threshold}%</label><input type="range" min={90} max={99} value={cfg.threshold} onChange={(e) => setCfg({ ...cfg, threshold: +e.target.value })} />
           <label className="pb-check"><input type="checkbox" checked={cfg.useAi} onChange={(e) => setCfg({ ...cfg, useAi: e.target.checked })} /> Exigir confirmación de la IA</label>
@@ -225,7 +220,7 @@ export function ProfitBot() {
 
       {explain && <div className="pb-modal" onClick={() => setExplain(false)}><div onClick={(e) => e.stopPropagation()}>
         <header><b>¿Por qué {decision}?</b><button className="pb-ico" onClick={() => setExplain(false)}>✕</button></header>
-        <p className="pb-note">Motor: {eng?.confidence ?? 0}% de confluencia hacia {eng?.bias ?? "—"} (mínimo {cfg.threshold}%). Régimen: {eng?.regime}. Soporte {eng?.support?.toFixed(2) ?? "—"} · Resistencia {eng?.resistance?.toFixed(2) ?? "—"}.</p>
+        <p className="pb-note">Motor: {eng?.confidence ?? 0}% de confluencia hacia {eng?.bias ?? "—"} (mínimo {cfg.threshold}%). Régimen: {eng?.regime}. Soporte y resistencia marcados en el gráfico.</p>
         <ul className="pb-list">{eng?.checks.map((c, i) => <li key={i} className={c.vote === 1 ? "bull" : c.vote === -1 ? "bear" : "wait"}><b>{c.name}</b><span>{c.detail}</span></li>)}</ul>
         {ai && <div className="pb-card wait"><b>Lo que ve la IA ({ai.confidence}%)</b><p>{ai.reasoning}</p></div>}
       </div></div>}

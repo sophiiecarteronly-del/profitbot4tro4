@@ -1,0 +1,236 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { analyze, finalDecision, ENTRY_THRESHOLD, type Analysis, type Direction } from "@/lib/engine";
+import { ema, type Candle } from "@/lib/indicators";
+import { askGemini, type AiResult } from "@/lib/gemini";
+import { playSignal } from "@/lib/sound";
+
+const PAIRS: Record<string, string> = { "Crypto IDX": "BTCUSDT", "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT", "EUR/USD": "EURUSDT" };
+const EXP = { "1m": 1, "3m": 3, "5m": 5 } as const;
+type Exp = keyof typeof EXP;
+type Tab = "senal" | "grafico" | "ia" | "hist" | "config";
+type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss" };
+type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number };
+const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD };
+
+async function fetchCandles(symbol: string): Promise<Candle[]> {
+  for (const host of ["https://data-api.binance.vision", "https://api.binance.com"]) {
+    try {
+      const r = await fetch(`${host}/api/v3/klines?symbol=${symbol}&interval=1m&limit=120`);
+      if (!r.ok) continue;
+      const rows: [string, string, string, string, string, string][] = await r.json();
+      return rows.map((k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
+    } catch { /* try next host */ }
+  }
+  throw new Error("Sin datos de mercado");
+}
+
+function useLocal<T>(key: string, init: T) {
+  const [v, setV] = useState<T>(init);
+  useEffect(() => { try { const s = localStorage.getItem(key); if (s) setV({ ...init, ...JSON.parse(s) } as T); } catch { /* ignore */ } }, []); // eslint-disable-line
+  const set = useCallback((n: T) => { setV(n); localStorage.setItem(key, JSON.stringify(n)); }, [key]);
+  return [v, set] as const;
+}
+
+function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const cv = ref.current; if (!cv || candles.length < 2) return;
+    const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    const g = cv.getContext("2d")!; g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+    const view = candles.slice(-60), proj = 8, padR = 44;
+    const vals = view.flatMap((c) => [c.h, c.l]).concat(a ? [a.target] : []);
+    const max = Math.max(...vals), min = Math.min(...vals), span = max - min || 1;
+    const cw = (W - padR) / (view.length + proj);
+    const y = (p: number) => 6 + (1 - (p - min) / span) * (H - 14);
+    const css = getComputedStyle(cv);
+    const up = css.getPropertyValue("--bull").trim() || "#2f6", dn = css.getPropertyValue("--bear").trim() || "#f45", gold = css.getPropertyValue("--gold").trim() || "#fc3";
+    g.strokeStyle = "rgba(255,255,255,.05)";
+    for (let k = 0; k < 5; k++) { const yy = 6 + (k * (H - 14)) / 4; g.beginPath(); g.moveTo(0, yy); g.lineTo(W - padR, yy); g.stroke(); g.fillStyle = "rgba(255,255,255,.4)"; g.font = "9px Rajdhani"; g.fillText((max - (k * span) / 4).toFixed(span < 1 ? 5 : 1), W - padR + 3, yy + 3); }
+    view.forEach((c, i) => {
+      const x = i * cw + cw / 2, col = c.c >= c.o ? up : dn;
+      g.strokeStyle = col; g.fillStyle = col; g.beginPath(); g.moveTo(x, y(c.h)); g.lineTo(x, y(c.l)); g.stroke();
+      g.fillRect(x - cw * 0.35, Math.min(y(c.o), y(c.c)), cw * 0.7, Math.max(1, Math.abs(y(c.o) - y(c.c))));
+    });
+    const closes = candles.map((c) => c.c);
+    ([[9, gold], [21, "rgba(120,200,255,.8)"]] as const).forEach(([p, col]) => {
+      const e = ema(closes, p).slice(-60); g.strokeStyle = col; g.lineWidth = 1; g.beginPath();
+      e.forEach((v, i) => (i ? g.lineTo(i * cw + cw / 2, y(v)) : g.moveTo(cw / 2, y(v)))); g.stroke();
+    });
+    if (a) {
+      g.setLineDash([3, 3]);
+      ([[a.resistance, dn, "R"], [a.support, up, "S"]] as const).forEach(([lv, col, t]) => { if (lv == null) return; g.strokeStyle = col; g.beginPath(); g.moveTo(0, y(lv)); g.lineTo(W - padR, y(lv)); g.stroke(); g.fillStyle = col; g.fillText(t, 2, y(lv) - 2); });
+      const x0 = (view.length - 0.5) * cw, x1 = x0 + proj * cw, col = a.bias === "COMPRA" ? up : a.bias === "VENTA" ? dn : gold;
+      g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x0, y(a.price)); g.lineTo(x1, y(a.target)); g.stroke(); g.setLineDash([]);
+      g.globalAlpha = 0.15; g.fillStyle = col; g.fillRect(x0, y(a.target + a.atr) , x1 - x0, y(a.target - a.atr) - y(a.target + a.atr)); g.globalAlpha = 1;
+      g.beginPath(); g.arc(x1, y(a.target), 3, 0, 7); g.fill();
+      g.beginPath(); g.arc(x0, y(a.price), 3.5, 0, 7); g.fillStyle = gold; g.fill();
+    }
+  }, [candles, a]);
+  return <canvas ref={ref} className="pb-chart" />;
+}
+
+export function ProfitBot() {
+  const [cfg, setCfg] = useLocal<Cfg>("pb-cfg", DEF);
+  const [hist, setHist] = useLocal<{ items: Hist[] }>("pb-hist", { items: [] });
+  const [tab, setTab] = useState<Tab>("senal");
+  const [pair, setPair] = useState("Crypto IDX");
+  const [exp, setExp] = useState<Exp>("1m");
+  const [candles, setCandles] = useState<Candle[]>([]);
+  const [eng, setEng] = useState<Analysis | null>(null);
+  const [ai, setAi] = useState<AiResult | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [explain, setExplain] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [pip, setPip] = useState<Window | null>(null);
+  const [pos, setPos] = useState({ x: 24, y: 24 });
+  const video = useRef<HTMLVideoElement>(null);
+  const lastAlert = useRef<string>("");
+
+  const decision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
+
+  useEffect(() => {
+    let alive = true;
+    const run = async () => {
+      try { const c = await fetchCandles(PAIRS[pair] ?? "BTCUSDT"); if (!alive) return; setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold)); setErr(""); }
+      catch (e) { if (alive) setErr(e instanceof Error ? e.message : "Error"); }
+    };
+    void run(); const id = setInterval(run, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, [pair, exp, cfg.threshold]);
+
+  const runAi = useCallback(async () => {
+    if (!cfg.keys.length || aiBusy) return;
+    setAiBusy(true);
+    try {
+      let img: string | null = null;
+      const v = video.current;
+      if (sharing && v?.videoWidth) { const cv = document.createElement("canvas"); const s = Math.min(1, 1280 / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s; cv.getContext("2d")!.drawImage(v, 0, 0, cv.width, cv.height); img = cv.toDataURL("image/jpeg", 0.7).split(",")[1] ?? null; }
+      const r = await askGemini(cfg.keys, cfg.active, cfg.model, pair, `${EXP[exp]} minuto(s)`, eng, img);
+      setAi(r); if (r.keyIndex !== cfg.active) setCfg({ ...cfg, active: r.keyIndex });
+    } catch (e) { setErr(e instanceof Error ? e.message : "Error IA"); }
+    finally { setAiBusy(false); }
+  }, [cfg, aiBusy, sharing, pair, exp, eng, setCfg]);
+
+  // Ask the AI only when the engine already sees a 90%+ setup: saves credits.
+  useEffect(() => { if (cfg.useAi && eng?.direction !== "ESPERAR" && eng && !aiBusy) void runAi(); }, [eng?.direction, eng?.confidence]); // eslint-disable-line
+
+  useEffect(() => {
+    if (decision === "ESPERAR" || !eng) return;
+    const key = `${decision}-${candles.at(-1)?.t}`;
+    if (lastAlert.current === key) return; lastAlert.current = key;
+    if (cfg.sound) playSignal(decision);
+    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price }, ...hist.items].slice(0, 50) });
+  }, [decision]); // eslint-disable-line
+
+  async function share() {
+    if (sharing) { (video.current?.srcObject as MediaStream | null)?.getTracks().forEach((t) => t.stop()); setSharing(false); return; }
+    try { const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 1 } }); if (video.current) { video.current.srcObject = s; await video.current.play(); } s.getVideoTracks()[0]!.onended = () => setSharing(false); setSharing(true); } catch { /* cancelled */ }
+  }
+
+  async function openPip() {
+    const dpip = (window as unknown as { documentPictureInPicture?: { requestWindow: (o: object) => Promise<Window> } }).documentPictureInPicture;
+    if (!dpip) { setErr("Tu navegador no soporta ventana siempre visible (usá Chrome o Edge)"); return; }
+    const w = await dpip.requestWindow({ width: 378, height: 567 });
+    document.querySelectorAll("link[rel=stylesheet],style").forEach((n) => w.document.head.appendChild(n.cloneNode(true)));
+    w.document.body.className = "pb-pip-body";
+    w.addEventListener("pagehide", () => setPip(null));
+    setPip(w);
+  }
+
+  function drag(e: React.PointerEvent) {
+    if (pip) return;
+    const sx = e.clientX - pos.x, sy = e.clientY - pos.y;
+    const mv = (ev: PointerEvent) => setPos({ x: Math.max(0, ev.clientX - sx), y: Math.max(0, ev.clientY - sy) });
+    const upH = () => { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", upH); };
+    window.addEventListener("pointermove", mv); window.addEventListener("pointerup", upH);
+  }
+
+  const wins = hist.items.filter((h) => h.res === "win").length, losses = hist.items.filter((h) => h.res === "loss").length;
+  const shownConf = eng ? (cfg.useAi && ai ? Math.min(eng.confidence, ai.confidence) : eng.confidence) : 0;
+  const dirCls = decision === "COMPRA" ? "bull" : decision === "VENTA" ? "bear" : "wait";
+
+  const win = (
+    <div className={`pb-win ${pip ? "in-pip" : ""}`} style={pip ? undefined : { left: pos.x, top: pos.y }}>
+      <video ref={video} muted playsInline hidden />
+      <header className="pb-head" onPointerDown={drag}>
+        <span className="pb-logo">PROFITBOT <b>4.0</b></span>
+        <span className={`pb-dot ${err ? "off" : ""}`} title={err || "En vivo"} />
+        <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
+      </header>
+      <div className="pb-bar">
+        <select value={pair} onChange={(e) => setPair(e.target.value)}>{Object.keys(PAIRS).map((p) => <option key={p}>{p}</option>)}</select>
+        {(Object.keys(EXP) as Exp[]).map((k) => <button key={k} className={`pb-chip ${exp === k ? "on" : ""}`} onClick={() => setExp(k)}>{k}</button>)}
+      </div>
+
+      <main className="pb-body">
+        {tab === "senal" && <>
+          <Chart candles={candles} a={eng} />
+          <div className={`pb-signal ${dirCls}`}>
+            <div>
+              <small>SEÑAL {cfg.useAi && cfg.keys.length ? "MOTOR + IA" : "MOTOR"}</small>
+              <strong>{decision === "COMPRA" ? "▲ COMPRA" : decision === "VENTA" ? "▼ VENTA" : "ESPERAR"}</strong>
+              <small>Sesgo: {eng?.bias ?? "—"} · {eng?.regime ?? "cargando"}</small>
+            </div>
+            <div className="pb-ring" style={{ ["--p" as string]: shownConf }}><span>{shownConf}%</span></div>
+          </div>
+          <div className="pb-meter"><i style={{ width: `${shownConf}%` }} /><em style={{ left: `${cfg.threshold}%` }} /></div>
+          <div className="pb-row">
+            <button className="pb-btn ghost" onClick={() => setExplain(true)}>Consultar</button>
+            <button className="pb-btn" disabled={!cfg.keys.length || aiBusy} onClick={runAi}>{aiBusy ? "Analizando…" : "Analizar con IA"}</button>
+          </div>
+          <div className="pb-stats"><span>Aciertos<b>{wins + losses ? Math.round((wins / (wins + losses)) * 100) : 0}%</b></span><span>Señales<b>{hist.items.length}</b></span><span>Precio<b>{eng?.price.toFixed(2) ?? "—"}</b></span></div>
+        </>}
+
+        {tab === "grafico" && <>
+          <Chart candles={candles} a={eng} />
+          <ul className="pb-list">{eng?.checks.map((c, i) => <li key={i} className={c.vote === 1 ? "bull" : c.vote === -1 ? "bear" : "wait"}><b>{c.vote === 1 ? "▲" : c.vote === -1 ? "▼" : "•"} {c.name}</b><span>{c.detail}</span></li>)}</ul>
+          <p className="pb-note">Línea punteada: movimiento proyectado al vencimiento y zona de ±1 ATR. S/R: soportes y resistencias detectados.</p>
+        </>}
+
+        {tab === "ia" && <>
+          <button className="pb-btn ghost wide" onClick={share}>{sharing ? "■ Dejar de compartir Binomo" : "◉ Compartir pantalla de Binomo"}</button>
+          <p className="pb-note">{sharing ? "La IA mira tu gráfico real de Binomo en cada análisis." : "Sin compartir, la IA solo usa los datos del motor."}</p>
+          {ai ? <div className={`pb-card ${ai.direction === "COMPRA" ? "bull" : ai.direction === "VENTA" ? "bear" : "wait"}`}><b>Gemini: {ai.direction} · {ai.confidence}%</b><p>{ai.reasoning}</p></div> : <p className="pb-note">{cfg.keys.length ? "La IA se consulta sola cuando el motor llega al 90%, o con el botón Analizar." : "Agregá tu clave de Google en Configuración."}</p>}
+        </>}
+
+        {tab === "hist" && <ul className="pb-list">{hist.items.length === 0 && <li className="wait"><span>Todavía no hubo entradas ≥ {cfg.threshold}%.</span></li>}
+          {hist.items.map((h, i) => <li key={h.t} className={h.dir === "COMPRA" ? "bull" : "bear"}><b>{h.dir} {h.pair} {h.exp} · {h.conf}%</b><span>{new Date(h.t).toLocaleTimeString()} @ {h.price.toFixed(2)}
+            <button className={`pb-mini ${h.res === "win" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "win" }; setHist({ items: it }); }}>✓</button>
+            <button className={`pb-mini ${h.res === "loss" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "loss" }; setHist({ items: it }); }}>✗</button></span></li>)}</ul>}
+
+        {tab === "config" && <div className="pb-cfg">
+          <label>Claves API de Google (Gemini)</label>
+          {cfg.keys.map((k, i) => <div key={i} className="pb-key"><span className={i === cfg.active ? "on" : ""}>{i === cfg.active ? "● " : ""}Cuenta {i + 1} · …{k.slice(-4)}</span>
+            <button className="pb-mini" onClick={() => setCfg({ ...cfg, active: i })}>Usar</button>
+            <button className="pb-mini" onClick={() => setCfg({ ...cfg, keys: cfg.keys.filter((_, j) => j !== i), active: 0 })}>✗</button></div>)}
+          <div className="pb-row"><input type="password" placeholder="Pegá una clave AIza…" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
+            <button className="pb-btn" onClick={() => { if (keyDraft.trim()) { setCfg({ ...cfg, keys: [...cfg.keys, keyDraft.trim()] }); setKeyDraft(""); } }}>Agregar</button></div>
+          <p className="pb-note">Si una cuenta se queda sin crédito, el bot pasa sola a la siguiente. Las claves quedan guardadas solo en este navegador.</p>
+          <label>Modelo</label><input value={cfg.model} onChange={(e) => setCfg({ ...cfg, model: e.target.value })} />
+          <label>Seguridad mínima para entrar: {cfg.threshold}%</label><input type="range" min={90} max={99} value={cfg.threshold} onChange={(e) => setCfg({ ...cfg, threshold: +e.target.value })} />
+          <label className="pb-check"><input type="checkbox" checked={cfg.useAi} onChange={(e) => setCfg({ ...cfg, useAi: e.target.checked })} /> Exigir confirmación de la IA</label>
+          <label className="pb-check"><input type="checkbox" checked={cfg.sound} onChange={(e) => setCfg({ ...cfg, sound: e.target.checked })} /> Sonido en COMPRA y VENTA</label>
+          <div className="pb-row"><button className="pb-btn ghost" onClick={() => playSignal("COMPRA")}>Probar ▲</button><button className="pb-btn ghost" onClick={() => playSignal("VENTA")}>Probar ▼</button></div>
+        </div>}
+        {err && <p className="pb-err">{err}</p>}
+      </main>
+
+      <nav className="pb-tabs">
+        {([["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["hist", "Historial"], ["config", "Config"]] as [Tab, string][]).map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}
+      </nav>
+
+      {explain && <div className="pb-modal" onClick={() => setExplain(false)}><div onClick={(e) => e.stopPropagation()}>
+        <header><b>¿Por qué {decision}?</b><button className="pb-ico" onClick={() => setExplain(false)}>✕</button></header>
+        <p className="pb-note">Motor: {eng?.confidence ?? 0}% de confluencia hacia {eng?.bias ?? "—"} (mínimo {cfg.threshold}%). Régimen: {eng?.regime}. Soporte {eng?.support?.toFixed(2) ?? "—"} · Resistencia {eng?.resistance?.toFixed(2) ?? "—"}.</p>
+        <ul className="pb-list">{eng?.checks.map((c, i) => <li key={i} className={c.vote === 1 ? "bull" : c.vote === -1 ? "bear" : "wait"}><b>{c.name}</b><span>{c.detail}</span></li>)}</ul>
+        {ai && <div className="pb-card wait"><b>Lo que ve la IA ({ai.confidence}%)</b><p>{ai.reasoning}</p></div>}
+      </div></div>}
+    </div>
+  );
+
+  return pip ? <>{createPortal(win, pip.document.body)}<p className="pb-pip-msg">PROFITBOT está abierto en una ventana flotante siempre visible.</p></> : win;
+}

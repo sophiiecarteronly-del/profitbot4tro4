@@ -28,3 +28,8 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+- Gemini is called from the browser with the user's own keys (stored in localStorage) so they can rotate accounts; do not move it to the Lovable gateway without asking.
+- Signal logic lives in src/lib/engine.ts; finalDecision is the single 90% gate, covered by src/test/engine.test.ts.
+- Market candles come from Binance public klines (BTCUSDT as Crypto IDX reference) because Binomo has no public feed.

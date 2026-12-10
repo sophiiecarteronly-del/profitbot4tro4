@@ -33,3 +33,4 @@ use the editor.
 - Gemini is called from the browser with the user's own keys (stored in localStorage) so they can rotate accounts; do not move it to the Lovable gateway without asking.
 - Signal logic lives in src/lib/engine.ts; finalDecision is the single 90% gate, covered by src/test/engine.test.ts.
 - Candles are read from the pixels of the shared Binomo screen (src/lib/screenReader.ts); no external price feed, the user only wants the real Binomo chart.
+- On-demand signal explanations (incl. lost trades) go through the Lovable AI Gateway in src/lib/explain.*.ts with the saved Binomo capture and candles; the user asked for this, Gemini keys still drive the live signal.

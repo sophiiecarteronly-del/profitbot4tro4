@@ -4,12 +4,35 @@ import { analyze, finalDecision, ENTRY_THRESHOLD, type Analysis, type Direction 
 import { ema, type Candle } from "@/lib/indicators";
 import { askGemini, type AiResult } from "@/lib/gemini";
 import { playSignal } from "@/lib/sound";
+import { explainSignal } from "@/lib/explain.functions";
+import { useServerFn } from "@tanstack/react-start";
 import { DEFAULT_CROP, grabFrame, readCandles, type Crop } from "@/lib/screenReader";
 
 const EXP = { "1m": 1, "3m": 3, "5m": 5 } as const;
 type Exp = keyof typeof EXP;
 type Tab = "senal" | "grafico" | "ia" | "hist" | "config";
-type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss" };
+type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss"; snap?: Snap };
+type Snap = { candles: Candle[]; img?: string | undefined; checks: string[] };
+
+function snapImage(v: HTMLVideoElement | null, w = 640, q = 0.6): string | undefined {
+  if (!v?.videoWidth) return undefined;
+  const cv = document.createElement("canvas"); const s = Math.min(1, w / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s;
+  cv.getContext("2d")!.drawImage(v, 0, 0, cv.width, cv.height); return cv.toDataURL("image/jpeg", q).split(",")[1];
+}
+
+/** Shows the real shared Binomo screen and the area the reader uses. */
+function LiveView({ video, crop, on }: { video: React.RefObject<HTMLVideoElement | null>; crop: Crop; on: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    if (!on) return;
+    const draw = () => { const v = video.current, cv = ref.current; if (!v?.videoWidth || !cv) return;
+      cv.width = cv.clientWidth * 2; cv.height = (cv.width * v.videoHeight) / v.videoWidth; const g = cv.getContext("2d")!;
+      g.drawImage(v, 0, 0, cv.width, cv.height); g.strokeStyle = "#fc3"; g.lineWidth = 3; g.setLineDash([8, 5]);
+      g.strokeRect((cv.width * crop.left) / 100, (cv.height * crop.top) / 100, cv.width * (1 - (crop.left + crop.right) / 100), cv.height * (1 - (crop.top + crop.bottom) / 100)); };
+    draw(); const id = setInterval(draw, 1000); return () => clearInterval(id);
+  }, [on, crop, video]);
+  return on ? <canvas ref={ref} className="pb-live" title="Tu pantalla de Binomo en vivo. El recuadro dorado es lo que lee el bot." /> : null;
+}
 type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number; crop: Crop };
 const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP };
 
@@ -77,6 +100,18 @@ export function ProfitBot() {
   const [pos, setPos] = useState({ x: 24, y: 24 });
   const video = useRef<HTMLVideoElement>(null);
   const lastAlert = useRef<string>("");
+  const explainFn = useServerFn(explainSignal);
+  const [why, setWhy] = useState<{ h: Hist; text: string; busy: boolean; error?: string } | null>(null);
+
+  async function askWhy(h: Hist) {
+    const snap: Snap = h.snap ?? { candles, img: snapImage(video.current), checks: eng?.checks.map((c) => `${c.name}: ${c.detail}`) ?? [] };
+    const item = { ...h, snap };
+    setWhy({ h: item, text: "", busy: true });
+    try {
+      const r = await explainFn({ data: { dir: h.dir, conf: h.conf, exp: h.exp, res: h.res, checks: snap.checks, candles: snap.candles.slice(-60).map(({ o, h: hi, l, c }) => ({ o, h: hi, l, c })), image: snap.img } });
+      setWhy({ h: item, text: r.text, busy: false, ...(r.error ? { error: r.error } : {}) });
+    } catch { setWhy({ h: item, text: "", busy: false, error: "No se pudo generar la explicación." }); }
+  }
 
   const decision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
 
@@ -114,7 +149,7 @@ export function ProfitBot() {
     const key = `${decision}-${candles.at(-1)?.t}`;
     if (lastAlert.current === key) return; lastAlert.current = key;
     if (cfg.sound) playSignal(decision);
-    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price }, ...hist.items].slice(0, 50) });
+    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items].slice(0, 50) });
   }, [decision]); // eslint-disable-line
 
   async function share() {
@@ -160,6 +195,8 @@ export function ProfitBot() {
       <main className="pb-body">
         {tab === "senal" && <>
           {!sharing && <div className="pb-card wait"><b>Conectá la pantalla de Binomo</b><p>Tocá "Conectar Binomo" y elegí la pestaña donde tenés abierto Crypto IDX. El bot lee las velas reales de tu gráfico.</p></div>}
+          <LiveView video={video} crop={cfg.crop ?? DEFAULT_CROP} on={sharing} />
+          {sharing && <p className="pb-note">Arriba: tu pantalla real de Binomo. Si no es Crypto IDX, tocá "● Binomo en vivo" y elegí la pestaña correcta. Abajo: las velas que leyó el bot.</p>}
           <Chart candles={candles} a={eng} />
           <div className={`pb-signal ${dirCls}`}>
             <div>
@@ -192,7 +229,8 @@ export function ProfitBot() {
         {tab === "hist" && <ul className="pb-list">{hist.items.length === 0 && <li className="wait"><span>Todavía no hubo entradas ≥ {cfg.threshold}%.</span></li>}
           {hist.items.map((h, i) => <li key={h.t} className={h.dir === "COMPRA" ? "bull" : "bear"}><b>{h.dir} {h.pair} {h.exp} · {h.conf}%</b><span>{new Date(h.t).toLocaleTimeString()}
             <button className={`pb-mini ${h.res === "win" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "win" }; setHist({ items: it }); }}>✓</button>
-            <button className={`pb-mini ${h.res === "loss" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "loss" }; setHist({ items: it }); }}>✗</button></span></li>)}</ul>}
+            <button className={`pb-mini ${h.res === "loss" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "loss" }; setHist({ items: it }); }}>✗</button>
+            <button className="pb-mini" title="Explicar con IA" onClick={() => void askWhy(h)}>?</button></span></li>)}</ul>}
 
         {tab === "config" && <div className="pb-cfg">
           <label>Claves API de Google (Gemini)</label>
@@ -222,7 +260,14 @@ export function ProfitBot() {
         <header><b>¿Por qué {decision}?</b><button className="pb-ico" onClick={() => setExplain(false)}>✕</button></header>
         <p className="pb-note">Motor: {eng?.confidence ?? 0}% de confluencia hacia {eng?.bias ?? "—"} (mínimo {cfg.threshold}%). Régimen: {eng?.regime}. Soporte y resistencia marcados en el gráfico.</p>
         <ul className="pb-list">{eng?.checks.map((c, i) => <li key={i} className={c.vote === 1 ? "bull" : c.vote === -1 ? "bear" : "wait"}><b>{c.name}</b><span>{c.detail}</span></li>)}</ul>
+        <button className="pb-btn wide" onClick={() => { setExplain(false); void askWhy({ t: Date.now(), pair, exp, dir: decision === "ESPERAR" ? (eng?.bias ?? "ESPERAR") : decision, conf: eng?.confidence ?? 0, price: eng?.price ?? 0 }); }}>Explicar con IA (captura + velas)</button>
         {ai && <div className="pb-card wait"><b>Lo que ve la IA ({ai.confidence}%)</b><p>{ai.reasoning}</p></div>}
+      </div></div>}
+      {why && <div className="pb-modal" onClick={() => setWhy(null)}><div onClick={(e) => e.stopPropagation()}>
+        <header><b>{why.h.dir} {why.h.exp} · {why.h.conf}% {why.h.res === "loss" ? "· ✗ PERDIDA" : why.h.res === "win" ? "· ✓ GANADA" : ""}</b><button className="pb-ico" onClick={() => setWhy(null)}>✕</button></header>
+        {why.h.snap?.img && <img className="pb-live" src={`data:image/jpeg;base64,${why.h.snap.img}`} alt="Captura de Binomo en el momento de la señal" />}
+        {why.h.snap && why.h.snap.candles.length > 1 && <Chart candles={why.h.snap.candles} a={null} />}
+        {why.busy ? <p className="pb-note">La IA está analizando la captura y las velas…</p> : why.error ? <p className="pb-err">{why.error}</p> : <div className={`pb-card ${why.h.res === "loss" ? "bear" : why.h.res === "win" ? "bull" : "wait"}`}><b>{why.h.res === "loss" ? "Por qué falló" : "Por qué esta señal"}</b><p>{why.text}</p></div>}
       </div></div>}
     </div>
   );

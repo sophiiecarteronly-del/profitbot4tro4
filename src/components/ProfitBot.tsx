@@ -123,7 +123,22 @@ export function ProfitBot() {
     } catch { setWhy({ h: item, text: "", busy: false, error: "No se pudo generar la explicación." }); }
   }
 
-  const decision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
+  const rawDecision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
+
+  // Anti flip-flop: a signal must repeat on 3 consecutive reads (~6 s), then it stays locked until expiry.
+  const streak = useRef<{ dir: Direction; n: number }>({ dir: "ESPERAR", n: 0 });
+  const [lock, setLock] = useState<{ dir: Direction; until: number } | null>(null);
+  const [now, setNow] = useState(0);
+  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
+  useEffect(() => {
+    if (lock && Date.now() < lock.until) return;
+    const st = streak.current;
+    if (rawDecision === st.dir) st.n++; else { st.dir = rawDecision; st.n = 1; }
+    if (rawDecision !== "ESPERAR" && st.n >= 3) { setLock({ dir: rawDecision, until: Date.now() + EXP[exp] * 60000 }); st.n = 0; }
+    else if (lock) setLock(null);
+  }, [frames]); // eslint-disable-line
+  const decision: Direction = lock && (now || Date.now()) < lock.until ? lock.dir : "ESPERAR";
+  const lockLeft = lock && decision !== "ESPERAR" ? Math.max(0, Math.ceil((lock.until - now) / 1000)) : 0;
 
   // Reads the real Binomo chart from the shared screen every 2 s.
   useEffect(() => {
@@ -160,11 +175,11 @@ export function ProfitBot() {
 
   useEffect(() => {
     if (decision === "ESPERAR" || !eng) return;
-    const key = `${decision}-${candles.at(-1)?.t}`;
+    const key = `${decision}-${lock?.until}`;
     if (lastAlert.current === key) return; lastAlert.current = key;
     if (cfg.sound) playSignal(decision);
     setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items.map((h, k) => (k >= 9 && h.snap?.img ? { ...h, snap: { candles: h.snap.candles, checks: h.snap.checks } } : h))].slice(0, 40) });
-  }, [decision]); // eslint-disable-line
+  }, [decision, lock?.until]); // eslint-disable-line
 
   async function share() {
     if (sharing) { (video.current?.srcObject as MediaStream | null)?.getTracks().forEach((t) => t.stop()); setSharing(false); return; }
@@ -173,7 +188,7 @@ export function ProfitBot() {
 
   function analyzeNow() { tickRef.current(); if (cfg.keys.length) void runAi(); }
   function restart(clearMemory: boolean) {
-    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = "";
+    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = ""; setLock(null); streak.current = { dir: "ESPERAR", n: 0 };
     if (clearMemory) { setHist({ items: [] }); setWhy(null); }
     else setHist({ items: hist.items.map(({ snap, ...h }) => (snap ? { ...h, snap: { candles: snap.candles.slice(-40), checks: snap.checks } } : h)).slice(0, 20) });
     setRunId((n) => n + 1);
@@ -207,6 +222,7 @@ export function ProfitBot() {
       <header className="pb-head" onPointerDown={drag}>
         <span className="pb-logo">PROFITBOT <b>4.0</b></span>
         <span className={`pb-dot ${err ? "off" : ""}`} title={err || "En vivo"} />
+        <button className="pb-ico" onClick={() => restart(false)} title="Reiniciar el bot">⟳</button>
         <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
       </header>
       <div className="pb-bar">
@@ -225,6 +241,7 @@ export function ProfitBot() {
             <div>
               <small>SEÑAL {cfg.useAi && cfg.keys.length ? "MOTOR + IA" : "MOTOR"}</small>
               <strong>{decision === "COMPRA" ? "▲ COMPRA" : decision === "VENTA" ? "▼ VENTA" : "ESPERAR"}</strong>
+              {lockLeft > 0 && <small>Señal fija · vence en {Math.floor(lockLeft / 60)}:{String(lockLeft % 60).padStart(2, "0")}</small>}
               <small>Sesgo: {eng?.bias ?? "—"} · {eng?.regime ?? "cargando"}</small>
             </div>
             <div className="pb-ring" style={{ ["--p" as string]: shownConf }}><span>{shownConf}%</span></div>

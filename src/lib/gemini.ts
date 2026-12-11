@@ -4,9 +4,9 @@ export type AiResult = { direction: Direction; confidence: number; reasoning: st
 
 /** Calls Gemini with the user's own keys; on quota/auth errors rotates to the next key. */
 export async function askGemini(keys: string[], startIndex: number, model: string, pair: string, expiry: string, engine: Analysis | null, image: string | null): Promise<AiResult> {
-  const prompt = `Sos un analista profesional de opciones binarias en Binomo. Activo: ${pair}. Vencimiento: ${expiry}.
+  const prompt = `Sos un trader experto en scalping de opciones binarias de muy corto plazo (1-5 min) sobre Crypto IDX en Binomo y Stockity: leés momentum, microestructura, barridos de liquidez, rechazos en soportes/resistencias y velas de agotamiento. Aun siendo scalper, solo das entrada con confianza >= 90%. Activo: ${pair}. Vencimiento: ${expiry}.
 Lectura cuantitativa del motor local: ${engine ? JSON.stringify({ sesgo: engine.bias, confluencia: engine.confidence, regimen: engine.regime, precio: engine.price, soporte: engine.support, resistencia: engine.resistance, atr: engine.atr, filtros: engine.checks.map((c) => `${c.name}: ${c.detail}`) }) : "sin datos"}.
-${image ? "Además tenés la captura del gráfico real de Binomo: analizá velas, estructura, soportes/resistencias, barridos de liquidez, falsas rupturas e indicadores visibles. No inventes valores que no se ven." : ""}
+${image ? "Además tenés la captura del gráfico real de la plataforma: analizá velas, estructura, soportes/resistencias, barridos de liquidez, falsas rupturas e indicadores visibles. No inventes valores que no se ven." : ""}
 Reglas: sé exigente. Solo devolvé COMPRA o VENTA si la confluencia es clara y tu confianza es >= 90. Ante cualquier duda, ESPERAR. Explicá en español, en 5-8 puntos breves, qué ves y por qué decidís eso.
 Respondé SOLO JSON: {"direction":"COMPRA|VENTA|ESPERAR","confidence":0-100,"reasoning":"..."}`;
   const parts: unknown[] = [{ text: prompt }];

@@ -8,7 +8,7 @@ export type ExplainInput = {
 export async function explainSignalServer(d: ExplainInput): Promise<{ text: string; error?: string }> {
   const resTxt = d.res === "loss" ? "La entrada SALIÓ PERDIDA. Explicá con honestidad por qué falló: qué señal engañó, qué se pasó por alto (falsa ruptura, barrido de liquidez, soporte/resistencia cercana, agotamiento, mercado lateral) y qué habría que mirar la próxima vez."
     : d.res === "win" ? "La entrada SALIÓ GANADORA. Explicá qué la confirmó." : "Todavía no se sabe el resultado.";
-  const prompt = `Sos un analista profesional de opciones binarias en Binomo (Crypto IDX). Señal: ${d.dir} con ${d.conf}% de confluencia, vencimiento ${d.exp}.
+  const prompt = `Sos un trader experto en scalping de opciones binarias de muy corto plazo (1-5 min) sobre Crypto IDX en Binomo y Stockity: leés momentum, microestructura, barridos de liquidez, rechazos en soportes/resistencias y velas de agotamiento. Aun siendo scalper, solo das entrada con confianza >= 90%. Señal: ${d.dir} con ${d.conf}% de confluencia, vencimiento ${d.exp}.
 ${resTxt}
 Filtros del motor: ${d.checks.join(" | ")}.
 Velas leídas de la pantalla real de Binomo (escala en píxeles, más alto = precio mayor), últimas ${d.candles.length}, de la más vieja a la más nueva: ${d.candles.map((c) => `${Math.round(c.o)}/${Math.round(c.h)}/${Math.round(c.l)}/${Math.round(c.c)}`).join(" ")}.

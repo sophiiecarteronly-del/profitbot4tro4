@@ -41,13 +41,16 @@ export function readCandles(img: ImageData): Candle[] {
   return candles.slice(-100);
 }
 
+let shared: HTMLCanvasElement | undefined;
+
 export function grabFrame(video: HTMLVideoElement, crop: Crop): ImageData | null {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw) return null;
   const sx = (vw * crop.left) / 100, sy = (vh * crop.top) / 100;
   const sw = vw * (1 - (crop.left + crop.right) / 100), sh = vh * (1 - (crop.top + crop.bottom) / 100);
   const scale = Math.min(1, 900 / sw);
-  const cv = document.createElement("canvas");
+  // Reused canvas: creating one every 2 s for hours piled up memory and slowed the analysis.
+  const cv = (shared ??= document.createElement("canvas"));
   cv.width = Math.round(sw * scale); cv.height = Math.round(sh * scale);
   const g = cv.getContext("2d", { willReadFrequently: true })!;
   g.drawImage(video, sx, sy, sw, sh, 0, 0, cv.width, cv.height);

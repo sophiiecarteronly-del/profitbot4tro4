@@ -33,13 +33,13 @@ function LiveView({ video, crop, on }: { video: React.RefObject<HTMLVideoElement
   }, [on, crop, video]);
   return on ? <canvas ref={ref} className="pb-live" title="Tu pantalla de Binomo en vivo. El recuadro dorado es lo que lee el bot." /> : null;
 }
-type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number; crop: Crop };
-const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP };
+type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number; crop: Crop; platform: "Binomo" | "Stockity" };
+const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP, platform: "Binomo" };
 
 function useLocal<T>(key: string, init: T) {
   const [v, setV] = useState<T>(init);
   useEffect(() => { try { const s = localStorage.getItem(key); if (s) setV({ ...init, ...JSON.parse(s) } as T); } catch { /* ignore */ } }, []); // eslint-disable-line
-  const set = useCallback((n: T) => { setV(n); localStorage.setItem(key, JSON.stringify(n)); }, [key]);
+  const set = useCallback((n: T) => { setV(n); try { localStorage.setItem(key, JSON.stringify(n)); } catch { try { localStorage.setItem(key, JSON.stringify(n, (k, v) => (k === "img" ? undefined : v))); } catch { /* storage full */ } } }, [key]);
   return [v, set] as const;
 }
 
@@ -71,11 +71,17 @@ function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
     });
     if (a) {
       g.setLineDash([3, 3]);
-      ([[a.resistance, dn, "R"], [a.support, up, "S"]] as const).forEach(([lv, col, t]) => { if (lv == null) return; g.strokeStyle = col; g.beginPath(); g.moveTo(0, y(lv)); g.lineTo(W - padR, y(lv)); g.stroke(); g.fillStyle = col; g.fillText(t, 2, y(lv) - 2); });
+      g.font = "bold 9px Rajdhani, sans-serif";
+      ([[a.resistance, dn, "RESISTENCIA"], [a.support, up, "SOPORTE"]] as const).forEach(([lv, col, t]) => { if (lv == null) return; const band = a.atr * 0.25; g.globalAlpha = 0.1; g.fillStyle = col; g.fillRect(0, y(lv + band), W - padR, Math.max(2, y(lv - band) - y(lv + band))); g.globalAlpha = 1; g.strokeStyle = col; g.beginPath(); g.moveTo(0, y(lv)); g.lineTo(W - padR, y(lv)); g.stroke(); g.fillStyle = col; g.fillText(t, 3, y(lv) - 3); });
+      g.strokeStyle = gold; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(0, y(a.price)); g.lineTo(W, y(a.price)); g.stroke(); g.globalAlpha = 1;
+      g.fillStyle = gold; g.fillRect(W - padR + 2, y(a.price) - 7, padR - 3, 14); g.fillStyle = "#111"; g.fillText("AHORA", W - padR + 6, y(a.price) + 3);
+      const xNow = (view.length - 0.5) * cw; g.strokeStyle = "rgba(255,255,255,.18)"; g.beginPath(); g.moveTo(xNow, 0); g.lineTo(xNow, H); g.stroke();
+      g.fillStyle = "rgba(255,255,255,.55)"; g.fillText("VENCE", xNow + proj * cw - 26, 10);
       const x0 = (view.length - 0.5) * cw, x1 = x0 + proj * cw, col = a.bias === "COMPRA" ? up : a.bias === "VENTA" ? dn : gold;
       g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x0, y(a.price)); g.lineTo(x1, y(a.target)); g.stroke(); g.setLineDash([]);
       g.globalAlpha = 0.15; g.fillStyle = col; g.fillRect(x0, y(a.target + a.atr) , x1 - x0, y(a.target - a.atr) - y(a.target + a.atr)); g.globalAlpha = 1;
       g.beginPath(); g.arc(x1, y(a.target), 3, 0, 7); g.fill();
+      g.fillStyle = col; g.fillText(a.bias === "COMPRA" ? "▲" : a.bias === "VENTA" ? "▼" : "•", x1 + 4, y(a.target) + 3);
       g.beginPath(); g.arc(x0, y(a.price), 3.5, 0, 7); g.fillStyle = gold; g.fill();
     }
   }, [candles, a]);
@@ -86,7 +92,10 @@ export function ProfitBot() {
   const [cfg, setCfg] = useLocal<Cfg>("pb-cfg", DEF);
   const [hist, setHist] = useLocal<{ items: Hist[] }>("pb-hist", { items: [] });
   const [tab, setTab] = useState<Tab>("senal");
+  const plat = cfg.platform === "Stockity" ? "Stockity" : "Binomo";
   const pair = "Crypto IDX";
+  const [frames, setFrames] = useState(0);
+  const [runId, setRunId] = useState(0);
   const [exp, setExp] = useState<Exp>("1m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [eng, setEng] = useState<Analysis | null>(null);
@@ -100,6 +109,7 @@ export function ProfitBot() {
   const [pos, setPos] = useState({ x: 24, y: 24 });
   const video = useRef<HTMLVideoElement>(null);
   const lastAlert = useRef<string>("");
+  const tickRef = useRef<() => void>(() => {});
   const explainFn = useServerFn(explainSignal);
   const [why, setWhy] = useState<{ h: Hist; text: string; busy: boolean; error?: string } | null>(null);
 
@@ -118,28 +128,32 @@ export function ProfitBot() {
   // Reads the real Binomo chart from the shared screen every 2 s.
   useEffect(() => {
     if (!sharing) { setCandles([]); setEng(null); return; }
-    const id = setInterval(() => {
+    const tick = () => {
       const v = video.current; if (!v) return;
+      if (v.paused || v.readyState < 2 || !(v.srcObject as MediaStream | null)?.active) { setErr(`La pantalla de ${plat} se cortó. Tocá Reiniciar o volvé a conectar.`); return; }
       const f = grabFrame(v, cfg.crop ?? DEFAULT_CROP); if (!f) return;
       const c = readCandles(f);
       if (c.length < 40) { setErr(`Leo ${c.length} velas en pantalla: alejá el zoom del gráfico de Binomo o ajustá el recorte en Config (mínimo 40).`); setCandles(c); setEng(null); return; }
-      setErr(""); setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold));
-    }, 2000);
+      setErr(""); setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold)); setFrames((n) => n + 1);
+    };
+    tickRef.current = tick; tick();
+    const id = setInterval(tick, 2000);
     return () => clearInterval(id);
-  }, [sharing, exp, cfg.threshold, cfg.crop]);
+  }, [sharing, exp, cfg.threshold, cfg.crop, runId, plat]); // eslint-disable-line
 
   const runAi = useCallback(async () => {
     if (!cfg.keys.length || aiBusy) return;
     setAiBusy(true);
+    const guard = setTimeout(() => setAiBusy(false), 30000);
     try {
       let img: string | null = null;
       const v = video.current;
       if (sharing && v?.videoWidth) { const cv = document.createElement("canvas"); const s = Math.min(1, 1280 / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s; cv.getContext("2d")!.drawImage(v, 0, 0, cv.width, cv.height); img = cv.toDataURL("image/jpeg", 0.7).split(",")[1] ?? null; }
-      const r = await askGemini(cfg.keys, cfg.active, cfg.model, pair, `${EXP[exp]} minuto(s)`, eng, img);
+      const r = await askGemini(cfg.keys, cfg.active, cfg.model, `${pair} (${plat})`, `${EXP[exp]} minuto(s)`, eng, img);
       setAi(r); if (r.keyIndex !== cfg.active) setCfg({ ...cfg, active: r.keyIndex });
     } catch (e) { setErr(e instanceof Error ? e.message : "Error IA"); }
-    finally { setAiBusy(false); }
-  }, [cfg, aiBusy, sharing, pair, exp, eng, setCfg]);
+    finally { clearTimeout(guard); setAiBusy(false); }
+  }, [cfg, aiBusy, sharing, pair, plat, exp, eng, setCfg]);
 
   // Ask the AI only when the engine already sees a 90%+ setup: saves credits.
   useEffect(() => { if (cfg.useAi && eng?.direction !== "ESPERAR" && eng && !aiBusy) void runAi(); }, [eng?.direction, eng?.confidence]); // eslint-disable-line
@@ -149,12 +163,20 @@ export function ProfitBot() {
     const key = `${decision}-${candles.at(-1)?.t}`;
     if (lastAlert.current === key) return; lastAlert.current = key;
     if (cfg.sound) playSignal(decision);
-    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items].slice(0, 50) });
+    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items.map((h, k) => (k >= 9 && h.snap?.img ? { ...h, snap: { candles: h.snap.candles, checks: h.snap.checks } } : h))].slice(0, 40) });
   }, [decision]); // eslint-disable-line
 
   async function share() {
     if (sharing) { (video.current?.srcObject as MediaStream | null)?.getTracks().forEach((t) => t.stop()); setSharing(false); return; }
     try { const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 1 } }); if (video.current) { video.current.srcObject = s; await video.current.play(); } s.getVideoTracks()[0]!.onended = () => setSharing(false); setSharing(true); } catch { /* cancelled */ }
+  }
+
+  function analyzeNow() { tickRef.current(); if (cfg.keys.length) void runAi(); }
+  function restart(clearMemory: boolean) {
+    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = "";
+    if (clearMemory) { setHist({ items: [] }); setWhy(null); }
+    else setHist({ items: hist.items.map(({ snap, ...h }) => (snap ? { ...h, snap: { candles: snap.candles.slice(-40), checks: snap.checks } } : h)).slice(0, 20) });
+    setRunId((n) => n + 1);
   }
 
   async function openPip() {
@@ -188,15 +210,16 @@ export function ProfitBot() {
         <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
       </header>
       <div className="pb-bar">
-        <button className={`pb-chip live ${sharing ? "on" : ""}`} onClick={share}>{sharing ? "● Binomo en vivo" : "◉ Conectar Binomo"}</button>
+        <button className="pb-chip" title="Cambiar plataforma" disabled={sharing} onClick={() => setCfg({ ...cfg, platform: plat === "Binomo" ? "Stockity" : "Binomo" })}>{plat}</button>
+        <button className={`pb-chip live ${sharing ? "on" : ""}`} onClick={share}>{sharing ? `● ${plat} en vivo` : `◉ Conectar ${plat}`}</button>
         {(Object.keys(EXP) as Exp[]).map((k) => <button key={k} className={`pb-chip ${exp === k ? "on" : ""}`} onClick={() => setExp(k)}>{k}</button>)}
       </div>
 
       <main className="pb-body">
         {tab === "senal" && <>
-          {!sharing && <div className="pb-card wait"><b>Conectá la pantalla de Binomo</b><p>Tocá "Conectar Binomo" y elegí la pestaña donde tenés abierto Crypto IDX. El bot lee las velas reales de tu gráfico.</p></div>}
+          {!sharing && <div className="pb-card wait"><b>Conectá la pantalla de {plat}</b><p>Elegí Binomo o Stockity arriba, tocá "Conectar" y elegí la pestaña donde tenés abierto Crypto IDX. El bot lee las velas reales de tu gráfico.</p></div>}
           <LiveView video={video} crop={cfg.crop ?? DEFAULT_CROP} on={sharing} />
-          {sharing && <p className="pb-note">Arriba: tu pantalla real de Binomo. Si no es Crypto IDX, tocá "● Binomo en vivo" y elegí la pestaña correcta. Abajo: las velas que leyó el bot.</p>}
+          {sharing && <p className="pb-note">Arriba: tu pantalla real de {plat}. Si no es Crypto IDX, tocá "● {plat} en vivo" y elegí la pestaña correcta. Abajo: las velas que leyó el bot.</p>}
           <Chart candles={candles} a={eng} />
           <div className={`pb-signal ${dirCls}`}>
             <div>
@@ -209,9 +232,13 @@ export function ProfitBot() {
           <div className="pb-meter"><i style={{ width: `${shownConf}%` }} /><em style={{ left: `${cfg.threshold}%` }} /></div>
           <div className="pb-row">
             <button className="pb-btn ghost" onClick={() => setExplain(true)}>Consultar</button>
-            <button className="pb-btn" disabled={!cfg.keys.length || aiBusy} onClick={runAi}>{aiBusy ? "Analizando…" : "Analizar con IA"}</button>
+            <button className="pb-btn" disabled={!sharing || aiBusy} onClick={analyzeNow}>{aiBusy ? "Analizando…" : "⚡ Analizar ahora"}</button>
           </div>
-          <div className="pb-stats"><span>Aciertos<b>{wins + losses ? Math.round((wins / (wins + losses)) * 100) : 0}%</b></span><span>Señales<b>{hist.items.length}</b></span><span>Velas leídas<b>{candles.length}</b></span></div>
+          <div className="pb-row">
+            <button className="pb-btn ghost" onClick={() => restart(false)} title="Limpia la memoria pesada y reinicia la lectura, sin perder tu historial">⟳ Reiniciar</button>
+            <button className="pb-btn ghost" onClick={() => { if (confirm("¿Borrar todo el historial y la memoria del bot?")) restart(true); }}>🗑 Borrar memoria</button>
+          </div>
+          <div className="pb-stats"><span>Aciertos<b>{wins + losses ? Math.round((wins / (wins + losses)) * 100) : 0}%</b></span><span>Señales<b>{hist.items.length}</b></span><span>Velas leídas<b>{candles.length}</b></span><span>Lecturas<b>{frames}</b></span></div>
         </>}
 
         {tab === "grafico" && <>
@@ -221,8 +248,8 @@ export function ProfitBot() {
         </>}
 
         {tab === "ia" && <>
-          <button className="pb-btn ghost wide" onClick={share}>{sharing ? "■ Dejar de compartir Binomo" : "◉ Compartir pantalla de Binomo"}</button>
-          <p className="pb-note">{sharing ? "La IA mira tu gráfico real de Binomo en cada análisis." : "Sin compartir, la IA solo usa los datos del motor."}</p>
+          <button className="pb-btn ghost wide" onClick={share}>{sharing ? `■ Dejar de compartir ${plat}` : `◉ Compartir pantalla de ${plat}`}</button>
+          <p className="pb-note">{sharing ? `La IA mira tu gráfico real de ${plat} en cada análisis.` : "Sin compartir, la IA solo usa los datos del motor."}</p>
           {ai ? <div className={`pb-card ${ai.direction === "COMPRA" ? "bull" : ai.direction === "VENTA" ? "bear" : "wait"}`}><b>Gemini: {ai.direction} · {ai.confidence}%</b><p>{ai.reasoning}</p></div> : <p className="pb-note">{cfg.keys.length ? "La IA se consulta sola cuando el motor llega al 90%, o con el botón Analizar." : "Agregá tu clave de Google en Configuración."}</p>}
         </>}
 
@@ -240,7 +267,7 @@ export function ProfitBot() {
           <div className="pb-row"><input type="password" placeholder="Pegá una clave AIza…" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
             <button className="pb-btn" onClick={() => { if (keyDraft.trim()) { setCfg({ ...cfg, keys: [...cfg.keys, keyDraft.trim()] }); setKeyDraft(""); } }}>Agregar</button></div>
           <p className="pb-note">Si una cuenta se queda sin crédito, el bot pasa sola a la siguiente. Las claves quedan guardadas solo en este navegador.</p>
-          <label>Recorte del gráfico de Binomo (%)</label>
+          <label>Recorte del gráfico de {plat} (%)</label>
           <div className="pb-row">{(["left", "right", "top", "bottom"] as const).map((k) => <input key={k} type="number" min={0} max={45} title={k} value={(cfg.crop ?? DEFAULT_CROP)[k]} onChange={(e) => setCfg({ ...cfg, crop: { ...(cfg.crop ?? DEFAULT_CROP), [k]: +e.target.value } })} />)}</div>
           <p className="pb-note">Izq · Der · Arriba · Abajo. Recortá para que solo queden las velas (sin botones Arriba/Abajo ni la escala de precios).</p>
           <label>Modelo</label><input value={cfg.model} onChange={(e) => setCfg({ ...cfg, model: e.target.value })} />

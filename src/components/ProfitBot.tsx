@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { analyze, finalDecision, ENTRY_THRESHOLD, type Analysis, type Direction } from "@/lib/engine";
+import { analyze, finalDecision, advanceEntry, emptyEntry, ENTRY_THRESHOLD, type Analysis, type Direction } from "@/lib/engine";
+import { chartFingerprint, finishObservation, sessionAllows, type Observation, type Sample, type TradingSession } from "@/lib/trading-session";
 import { ema, type Candle } from "@/lib/indicators";
 import { askGemini, type AiResult } from "@/lib/gemini";
 import { playSignal } from "@/lib/sound";
@@ -109,6 +110,19 @@ export function ProfitBot() {
   const [pos, setPos] = useState({ x: 24, y: 24 });
   const video = useRef<HTMLVideoElement>(null);
   const lastAlert = useRef<string>("");
+  const [review, setReview] = useState<"need5" | "read5" | "need15" | "read15" | "need1" | "live">("need5");
+  const [five, setFive] = useState<Observation | null>(null);
+  const [fifteen, setFifteen] = useState<Observation | null>(null);
+  const [session, setSession] = useState<TradingSession | null>(null);
+  const [showContext, setShowContext] = useState(false);
+  const [observedSeconds, setObservedSeconds] = useState(0);
+  const samples = useRef<Sample[]>([]);
+  const lastRead = useRef(0);
+  const fingerprint = useRef("");
+  const mediaStream = useRef<MediaStream | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const lastRequest = useRef(0);
+  const [aiEvidence, setAiEvidence] = useState<{ fingerprint: string; at: number } | null>(null);
   const tickRef = useRef<() => void>(() => {});
   const explainFn = useServerFn(explainSignal);
   const [why, setWhy] = useState<{ h: Hist; text: string; busy: boolean; error?: string } | null>(null);
@@ -123,73 +137,122 @@ export function ProfitBot() {
     } catch { setWhy({ h: item, text: "", busy: false, error: "No se pudo generar la explicación." }); }
   }
 
-  const rawDecision = finalDecision(eng, cfg.useAi && cfg.keys.length ? (ai ? { direction: ai.direction, confidence: ai.confidence } : { direction: "ESPERAR", confidence: 0 }) : null, cfg.threshold);
-
-  // Anti flip-flop: a signal must repeat on 3 consecutive reads (~6 s), then it stays locked until expiry.
-  const streak = useRef<{ dir: Direction; n: number }>({ dir: "ESPERAR", n: 0 });
-  const [lock, setLock] = useState<{ dir: Direction; until: number } | null>(null);
+  const [lock, setLock] = useState({ ...emptyEntry(), confidence: 0 });
   const [now, setNow] = useState(0);
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
+  const aiFresh = !!aiEvidence && aiEvidence.fingerprint === fingerprint.current && now - aiEvidence.at <= 20000;
+  const validAi = aiFresh && ai ? ai : { direction: "ESPERAR" as Direction, confidence: 0 };
+  const engineDecision = finalDecision(eng, cfg.useAi ? validAi : null, cfg.threshold);
+  const contextReady = review === "live" && sessionAllows(session, engineDecision, now, plat);
+  const rawDecision = sharing && now - lastRead.current <= 4000 && contextReady ? engineDecision : "ESPERAR";
   useEffect(() => {
-    if (lock && Date.now() < lock.until) return;
-    const st = streak.current;
-    if (rawDecision === st.dir) st.n++; else { st.dir = rawDecision; st.n = 1; }
-    if (rawDecision !== "ESPERAR" && st.n >= 3) { setLock({ dir: rawDecision, until: Date.now() + EXP[exp] * 60000 }); st.n = 0; }
-    else if (lock) setLock(null);
+    setLock((previous) => {
+      const next = advanceEntry(previous, rawDecision, Date.now(), EXP[exp]);
+      return { ...next, confidence: next.until !== previous.until ? Math.min(eng?.confidence ?? 0, cfg.useAi ? validAi.confidence : 100) : previous.confidence };
+    });
   }, [frames]); // eslint-disable-line
-  const decision: Direction = lock && (now || Date.now()) < lock.until ? lock.dir : "ESPERAR";
-  const lockLeft = lock && decision !== "ESPERAR" ? Math.max(0, Math.ceil((lock.until - now) / 1000)) : 0;
+  const decision: Direction = sharing && review === "live" && session && now < session.until && now < lock.until ? lock.dir : "ESPERAR";
+  const lockLeft = decision !== "ESPERAR" ? Math.max(0, Math.ceil((lock.until - now) / 1000)) : 0;
+
+  useEffect(() => {
+    if (review === "live" && session && now >= session.until) {
+      request.current?.abort(); setAi(null); setAiEvidence(null); setReview("need5"); setSession(null); setLock({ ...emptyEntry(), confidence: 0 });
+    }
+  }, [now, review, session]);
+  useEffect(() => {
+    request.current?.abort(); request.current = null; setAiBusy(false); setAi(null); setAiEvidence(null); lastRequest.current = 0;
+    setLock((old) => ({ ...old, candidate: "ESPERAR", readings: 0, since: 0 }));
+    return () => { request.current?.abort(); };
+  }, [cfg.useAi, cfg.keys, cfg.model, cfg.crop, cfg.threshold, exp, sharing, plat, review, runId]);
+  useEffect(() => {
+    if (video.current && mediaStream.current) { video.current.srcObject = mediaStream.current; void video.current.play().catch(() => {}); }
+  }, [pip]);
+  useEffect(() => {
+    setSession(null); setFive(null); setFifteen(null); setReview("need5"); samples.current = []; setObservedSeconds(0);
+  }, [plat, cfg.crop, sharing]);
 
   // Reads the real Binomo chart from the shared screen every 2 s.
   useEffect(() => {
     if (!sharing) { setCandles([]); setEng(null); return; }
     const tick = () => {
+      const at = Date.now();
+      if (at - lastRead.current < 1800) return;
       const v = video.current; if (!v) return;
-      if (v.paused || v.readyState < 2 || !(v.srcObject as MediaStream | null)?.active) { setErr(`La pantalla de ${plat} se cortó. Tocá Reiniciar o volvé a conectar.`); return; }
+      if (v.paused || v.readyState < 2 || !(v.srcObject as MediaStream | null)?.active) { setErr(`La pantalla de ${plat} se cortó. Tocá Reiniciar o volvé a conectar.`); setEng(null); samples.current = []; setObservedSeconds(0); return; }
       const f = grabFrame(v, cfg.crop ?? DEFAULT_CROP); if (!f) return;
       const c = readCandles(f);
-      if (c.length < 40) { setErr(`Leo ${c.length} velas en pantalla: alejá el zoom del gráfico de Binomo o ajustá el recorte en Config (mínimo 40).`); setCandles(c); setEng(null); return; }
-      setErr(""); setCandles(c); setEng(analyze(c, EXP[exp], cfg.threshold)); setFrames((n) => n + 1);
+      const closed = c.slice(0, -1);
+      if (closed.length < 40) { setErr(`Leo ${closed.length} velas cerradas: alejá el zoom del gráfico de ${plat} o ajustá el recorte en Config (mínimo 40).`); setCandles(c); setEng(null); samples.current = []; setObservedSeconds(0); setLock((old) => ({ ...old, candidate: "ESPERAR", readings: 0, since: 0 })); return; }
+      const analysis = analyze(closed, EXP[exp], Math.max(90, cfg.threshold));
+      fingerprint.current = chartFingerprint(c);
+      lastRead.current = at;
+      setErr(""); setCandles(c); setEng(analysis); setFrames((n) => n + 1);
+      if ((review === "read5" || review === "read15") && analysis) {
+        const previous = samples.current.at(-1);
+        if (previous && at - previous.at > 4000) samples.current = [];
+        samples.current = [...samples.current, { at, candles: closed, analysis }].slice(-20);
+        setObservedSeconds(Math.min(30, Math.floor((at - (samples.current[0]?.at ?? at)) / 1000)));
+        const observation = finishObservation(review === "read5" ? 5 : 15, samples.current, at);
+        if (observation) {
+          if (review === "read5") { setFive(observation); setReview("need15"); }
+          else { setFifteen(observation); setReview("need1"); }
+          samples.current = []; setObservedSeconds(0);
+        }
+      }
     };
     tickRef.current = tick; tick();
     const id = setInterval(tick, 2000);
-    return () => clearInterval(id);
-  }, [sharing, exp, cfg.threshold, cfg.crop, runId, plat]); // eslint-disable-line
+    return () => { clearInterval(id); tickRef.current = () => {}; };
+  }, [sharing, exp, cfg.threshold, cfg.crop, runId, plat, review]); // eslint-disable-line
 
   const runAi = useCallback(async () => {
-    if (!cfg.keys.length || aiBusy) return;
-    setAiBusy(true);
-    const guard = setTimeout(() => setAiBusy(false), 30000);
+    if (!cfg.useAi || !cfg.keys.length || request.current || !sharing || !eng || review !== "live" || !sessionAllows(session, eng.direction, Date.now(), plat)) return;
+    const signature = fingerprint.current;
+    const controller = new AbortController(); request.current = controller; lastRequest.current = Date.now();
+    setAiBusy(true); setAi(null); setAiEvidence(null);
+    const guard = setTimeout(() => controller.abort(), 20000);
     try {
-      let img: string | null = null;
-      const v = video.current;
-      if (sharing && v?.videoWidth) { const cv = document.createElement("canvas"); const s = Math.min(1, 1280 / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s; cv.getContext("2d")!.drawImage(v, 0, 0, cv.width, cv.height); img = cv.toDataURL("image/jpeg", 0.7).split(",")[1] ?? null; }
-      const r = await askGemini(cfg.keys, cfg.active, cfg.model, `${pair} (${plat})`, `${EXP[exp]} minuto(s)`, eng, img);
-      setAi(r); if (r.keyIndex !== cfg.active) setCfg({ ...cfg, active: r.keyIndex });
-    } catch (e) { setErr(e instanceof Error ? e.message : "Error IA"); }
-    finally { clearTimeout(guard); setAiBusy(false); }
-  }, [cfg, aiBusy, sharing, pair, plat, exp, eng, setCfg]);
+      const img = snapImage(video.current, 1280, 0.7) ?? null;
+      const r = await askGemini(cfg.keys, cfg.active, cfg.model, `${pair} (${plat})`, `${EXP[exp]} minuto(s)`, eng, img, { signal: controller.signal, context: `${session?.five.summary}\n${session?.fifteen.summary}` });
+      if (!controller.signal.aborted && signature === fingerprint.current) {
+        setAi(r); setAiEvidence({ fingerprint: signature, at: Date.now() });
+        if (r.keyIndex !== cfg.active) setCfg({ ...cfg, active: r.keyIndex });
+      }
+    } catch (e) { if (!controller.signal.aborted) setErr(e instanceof Error ? e.message : "Error IA"); }
+    finally { clearTimeout(guard); if (request.current === controller) { request.current = null; setAiBusy(false); } }
+  }, [cfg, sharing, pair, plat, exp, eng, review, session, setCfg]);
 
-  // Ask the AI only when the engine already sees a 90%+ setup: saves credits.
-  useEffect(() => { if (cfg.useAi && eng?.direction !== "ESPERAR" && eng && !aiBusy) void runAi(); }, [eng?.direction, eng?.confidence]); // eslint-disable-line
+  // A response belongs to one closed-candle snapshot, never to a later/opposite setup.
+  useEffect(() => {
+    if (cfg.useAi && eng && eng.direction !== "ESPERAR" && !aiFresh && Date.now() - lastRequest.current >= 10000 && Date.now() >= lock.until) void runAi();
+  }, [frames]); // eslint-disable-line
 
   useEffect(() => {
     if (decision === "ESPERAR" || !eng) return;
-    const key = `${decision}-${lock?.until}`;
+    const key = `${decision}-${lock.until}`;
     if (lastAlert.current === key) return; lastAlert.current = key;
     if (cfg.sound) playSignal(decision);
-    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: eng.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items.map((h, k) => (k >= 9 && h.snap?.img ? { ...h, snap: { candles: h.snap.candles, checks: h.snap.checks } } : h))].slice(0, 40) });
-  }, [decision, lock?.until]); // eslint-disable-line
+    setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: lock.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items.map((h, k) => (k >= 9 && h.snap?.img ? { ...h, snap: { candles: h.snap.candles, checks: h.snap.checks } } : h))].slice(0, 40) });
+  }, [decision, lock.until]); // eslint-disable-line
 
   async function share() {
-    if (sharing) { (video.current?.srcObject as MediaStream | null)?.getTracks().forEach((t) => t.stop()); setSharing(false); return; }
-    try { const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 1 } }); if (video.current) { video.current.srcObject = s; await video.current.play(); } s.getVideoTracks()[0]!.onended = () => setSharing(false); setSharing(true); } catch { /* cancelled */ }
+    if (sharing) { mediaStream.current?.getTracks().forEach((t) => t.stop()); mediaStream.current = null; setSharing(false); return; }
+    try { const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 1 } }); mediaStream.current = s; if (video.current) { video.current.srcObject = s; await video.current.play(); } s.getVideoTracks()[0]!.onended = () => setSharing(false); setSharing(true); } catch { /* cancelled */ }
   }
 
-  function analyzeNow() { tickRef.current(); if (cfg.keys.length) void runAi(); }
+  function analyzeNow() { tickRef.current(); if (cfg.useAi && cfg.keys.length) void runAi(); }
+  function confirmTimeframe() {
+    request.current?.abort(); setAi(null); setAiEvidence(null); setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; lastRead.current = 0; setObservedSeconds(0);
+    if (review === "need5") { setFive(null); setFifteen(null); setReview("read5"); }
+    else if (review === "need15") setReview("read15");
+    else if (review === "need1" && five && fifteen) {
+      const at = Date.now(); setSession({ five, fifteen, startedAt: at, until: at + 30 * 60000, platform: plat }); setReview("live");
+    }
+  }
   function restart(clearMemory: boolean) {
-    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = ""; setLock(null); streak.current = { dir: "ESPERAR", n: 0 };
-    if (clearMemory) { setHist({ items: [] }); setWhy(null); }
+    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = ""; request.current?.abort(); request.current = null; setAiEvidence(null); lastRead.current = 0; setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; setObservedSeconds(0);
+    if (review === "read5") setReview("need5"); if (review === "read15") setReview("need15");
+    if (clearMemory) { setHist({ items: [] }); setWhy(null); setSession(null); setFive(null); setFifteen(null); setReview("need5"); }
     else setHist({ items: hist.items.map(({ snap, ...h }) => (snap ? { ...h, snap: { candles: snap.candles.slice(-40), checks: snap.checks } } : h)).slice(0, 20) });
     setRunId((n) => n + 1);
   }
@@ -213,7 +276,7 @@ export function ProfitBot() {
   }
 
   const wins = hist.items.filter((h) => h.res === "win").length, losses = hist.items.filter((h) => h.res === "loss").length;
-  const shownConf = eng ? (cfg.useAi && ai ? Math.min(eng.confidence, ai.confidence) : eng.confidence) : 0;
+  const shownConf = decision !== "ESPERAR" ? lock.confidence : eng ? (cfg.useAi ? Math.min(eng.confidence, validAi.confidence) : eng.confidence) : 0;
   const dirCls = decision === "COMPRA" ? "bull" : decision === "VENTA" ? "bear" : "wait";
 
   const win = (
@@ -232,6 +295,16 @@ export function ProfitBot() {
       </div>
 
       <main className="pb-body">
+        <section className="pb-card wait" aria-label="Revisión de temporalidades">
+          <b>{review === "live" ? `Sesión 1m · ${Math.max(0, Math.ceil(((session?.until ?? now) - now) / 60000))} min restantes` : review === "need5" ? "Revisión: cambiá el gráfico a velas de 5 minutos" : review === "need15" ? "Ahora cambiá a velas de 15 minutos" : review === "need1" ? "Volvé al gráfico con velas de 1 minuto" : `Observando velas de ${review === "read5" ? 5 : 15}m · ${observedSeconds}/30s`}</b>
+          {review !== "live" && <p>Crypto IDX en {plat}. Entradas pausadas. El cambio se hace en la plataforma; el bot no puede verificar la temporalidad automáticamente.</p>}
+          {(review === "need5" || review === "need15" || review === "need1") && <button className="pb-btn wide" disabled={!sharing} onClick={confirmTimeframe}>{review === "need1" ? "OK, ya volví a 1m · iniciar sesión" : `OK, ya puse velas de ${review === "need5" ? 5 : 15}m`}</button>}
+          {(review === "read5" || review === "read15") && <><p role="status">{eng ? `${eng.regime} · sesgo ${eng.bias} · ${eng.confidence}% de confluencia. ${eng.checks.filter((c) => c.name === "Bloqueo").map((c) => c.detail).join(". ")}` : "Esperando al menos 40 velas cerradas legibles…"}</p><Chart candles={candles.slice(0, -1)} a={eng} /><button className="pb-btn ghost" onClick={() => { samples.current = []; setObservedSeconds(0); setReview(review === "read5" ? "need5" : "need15"); }}>Volver a confirmar temporalidad</button></>}
+          {five && <p>Guardado 5m: {five.analysis.bias} · {five.readings} lecturas</p>}
+          {fifteen && <p>Guardado 15m: {fifteen.analysis.bias} · {fifteen.readings} lecturas</p>}
+          {(five || fifteen) && <button className="pb-btn ghost" onClick={() => setShowContext(true)}>Ver contexto guardado</button>}
+          {review === "live" && <p>{cfg.useAi && !cfg.keys.length ? "Falta tu clave de Google: no se habilitan entradas con IA." : !contextReady ? "ESPERAR: las temporalidades mayores y el motor deben coincidir." : "Filtro selectivo: 90% mínimo, velas cerradas y confirmación estable de 10s."} Contexto solo de esta sesión abierta; se pierde al recargar.</p>}
+        </section>
         {tab === "senal" && <>
           {!sharing && <div className="pb-card wait"><b>Conectá la pantalla de {plat}</b><p>Elegí Binomo o Stockity arriba, tocá "Conectar" y elegí la pestaña donde tenés abierto Crypto IDX. El bot lee las velas reales de tu gráfico.</p></div>}
           <LiveView video={video} crop={cfg.crop ?? DEFAULT_CROP} on={sharing} />
@@ -239,13 +312,14 @@ export function ProfitBot() {
           <Chart candles={candles} a={eng} />
           <div className={`pb-signal ${dirCls}`}>
             <div>
-              <small>SEÑAL {cfg.useAi && cfg.keys.length ? "MOTOR + IA" : "MOTOR"}</small>
+              <small>SEÑAL {cfg.useAi ? "MOTOR + IA" : "MOTOR"}</small>
               <strong>{decision === "COMPRA" ? "▲ COMPRA" : decision === "VENTA" ? "▼ VENTA" : "ESPERAR"}</strong>
               {lockLeft > 0 && <small>Señal fija · vence en {Math.floor(lockLeft / 60)}:{String(lockLeft % 60).padStart(2, "0")}</small>}
               <small>Sesgo: {eng?.bias ?? "—"} · {eng?.regime ?? "cargando"}</small>
             </div>
             <div className="pb-ring" style={{ ["--p" as string]: shownConf }}><span>{shownConf}%</span></div>
           </div>
+          <p className="pb-note">Confluencia, no probabilidad garantizada. Una entrada por vencimiento; pausa de 60s antes de otra.</p>
           <div className="pb-meter"><i style={{ width: `${shownConf}%` }} /><em style={{ left: `${cfg.threshold}%` }} /></div>
           <div className="pb-row">
             <button className="pb-btn ghost" onClick={() => setExplain(true)}>Consultar</button>
@@ -288,7 +362,7 @@ export function ProfitBot() {
           <div className="pb-row">{(["left", "right", "top", "bottom"] as const).map((k) => <input key={k} type="number" min={0} max={45} title={k} value={(cfg.crop ?? DEFAULT_CROP)[k]} onChange={(e) => setCfg({ ...cfg, crop: { ...(cfg.crop ?? DEFAULT_CROP), [k]: +e.target.value } })} />)}</div>
           <p className="pb-note">Izq · Der · Arriba · Abajo. Recortá para que solo queden las velas (sin botones Arriba/Abajo ni la escala de precios).</p>
           <label>Modelo</label><input value={cfg.model} onChange={(e) => setCfg({ ...cfg, model: e.target.value })} />
-          <label>Seguridad mínima para entrar: {cfg.threshold}%</label><input type="range" min={90} max={99} value={cfg.threshold} onChange={(e) => setCfg({ ...cfg, threshold: +e.target.value })} />
+          <label>Seguridad mínima para entrar: {cfg.threshold}%</label><input type="range" min={90} max={99} value={cfg.threshold} onChange={(e) => setCfg({ ...cfg, threshold: Math.max(90, +e.target.value) })} />
           <label className="pb-check"><input type="checkbox" checked={cfg.useAi} onChange={(e) => setCfg({ ...cfg, useAi: e.target.checked })} /> Exigir confirmación de la IA</label>
           <label className="pb-check"><input type="checkbox" checked={cfg.sound} onChange={(e) => setCfg({ ...cfg, sound: e.target.checked })} /> Sonido en COMPRA y VENTA</label>
           <div className="pb-row"><button className="pb-btn ghost" onClick={() => playSignal("COMPRA")}>Probar ▲</button><button className="pb-btn ghost" onClick={() => playSignal("VENTA")}>Probar ▼</button></div>
@@ -300,6 +374,7 @@ export function ProfitBot() {
         {([["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["hist", "Historial"], ["config", "Config"]] as [Tab, string][]).map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}
       </nav>
 
+      {showContext && <div className="pb-modal"><div role="dialog" aria-label="Contexto de la sesión"><header><b>Contexto Crypto IDX · {plat}</b><button className="pb-ico" aria-label="Cerrar contexto" onClick={() => setShowContext(false)}>✕</button></header>{[five, fifteen].map((observation) => observation && <section key={observation.timeframe}><p>{observation.summary}</p><Chart candles={observation.candles} a={observation.analysis} /><ul className="pb-list">{observation.analysis.checks.map((check, i) => <li key={i} className="wait"><b>{check.name}</b><span>{check.detail}</span></li>)}</ul></section>)}<p className="pb-note">Capturas con escalas relativas distintas: los niveles no se comparan como precios. El contexto no garantiza resultados.</p></div></div>}
       {explain && <div className="pb-modal" onClick={() => setExplain(false)}><div onClick={(e) => e.stopPropagation()}>
         <header><b>¿Por qué {decision}?</b><button className="pb-ico" onClick={() => setExplain(false)}>✕</button></header>
         <p className="pb-note">Motor: {eng?.confidence ?? 0}% de confluencia hacia {eng?.bias ?? "—"} (mínimo {cfg.threshold}%). Régimen: {eng?.regime}. Soporte y resistencia marcados en el gráfico.</p>

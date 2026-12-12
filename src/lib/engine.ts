@@ -76,7 +76,22 @@ export function analyze(c: Candle[], expiryCandles = 1, threshold = ENTRY_THRESH
 
 /** Final gate: with AI on, both the engine and the AI must agree with ≥ threshold. */
 export function finalDecision(engine: Analysis | null, ai: { direction: Direction; confidence: number } | null, threshold = ENTRY_THRESHOLD): Direction {
-  if (!engine || engine.direction === "ESPERAR") return "ESPERAR";
+  threshold = Math.max(ENTRY_THRESHOLD, threshold);
+  if (!engine || engine.direction === "ESPERAR" || !Number.isFinite(engine.confidence) || engine.confidence < threshold || engine.checks?.some((c) => c.name === "Bloqueo")) return "ESPERAR";
   if (!ai) return engine.direction;
-  return ai.direction === engine.direction && ai.confidence >= threshold ? engine.direction : "ESPERAR";
+  return ai.direction === engine.direction && Number.isFinite(ai.confidence) && ai.confidence >= threshold && ai.confidence <= 100 ? engine.direction : "ESPERAR";
+}
+
+export type EntryState = { candidate: Direction; since: number; readings: number; dir: Direction; until: number; cooldownUntil: number };
+export const emptyEntry = (): EntryState => ({ candidate: "ESPERAR", since: 0, readings: 0, dir: "ESPERAR", until: 0, cooldownUntil: 0 });
+
+/** Only distinct valid screen reads count; never flip an active entry or immediately repeat a setup. */
+export function advanceEntry(state: EntryState, direction: Direction, now: number, expiryMinutes: number): EntryState {
+  if (now < state.until) return state;
+  if (now < state.cooldownUntil || direction === "ESPERAR") return { ...state, dir: "ESPERAR", candidate: "ESPERAR", readings: 0, since: 0 };
+  const same = state.candidate === direction;
+  const next = { ...state, dir: "ESPERAR" as Direction, candidate: direction, since: same ? state.since : now, readings: same ? state.readings + 1 : 1 };
+  if (next.readings < 6 || now - next.since < 10000) return next;
+  const until = now + Math.max(1, expiryMinutes) * 60000;
+  return { ...next, candidate: "ESPERAR", readings: 0, dir: direction, until, cooldownUntil: until + 60000 };
 }

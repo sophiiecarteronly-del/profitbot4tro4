@@ -34,3 +34,5 @@ use the editor.
 - Signal logic lives in src/lib/engine.ts; finalDecision is the single 90% gate, covered by src/test/engine.test.ts.
 - Candles are read from the pixels of the shared Binomo screen (src/lib/screenReader.ts); no external price feed, the user only wants the real Binomo chart.
 - On-demand signal explanations (incl. lost trades) go through the Lovable AI Gateway in src/lib/explain.*.ts with the saved Binomo capture and candles; the user asked for this, Gemini keys still drive the live signal.
+- Session context lives in src/lib/trading-session.ts and React memory only, because higher-timeframe observations expire within the open trading session; never persist captures or Gemini keys to a server without consent.
+- Entries use closed candles, snapshot-bound expiring Gemini confirmation, engine advanceEntry stability/cooldown, and matching session context to prevent stale or rapid opposite signals; finalDecision remains the minimum-confidence gate.

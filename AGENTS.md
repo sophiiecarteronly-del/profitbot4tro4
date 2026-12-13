@@ -36,3 +36,5 @@ use the editor.
 - On-demand signal explanations (incl. lost trades) go through the Lovable AI Gateway in src/lib/explain.*.ts with the saved Binomo capture and candles; the user asked for this, Gemini keys still drive the live signal.
 - Session context lives in src/lib/trading-session.ts and React memory only, because higher-timeframe observations expire within the open trading session; never persist captures or Gemini keys to a server without consent.
 - Entries use closed candles, snapshot-bound expiring Gemini confirmation, engine advanceEntry stability/cooldown, and matching session context to prevent stale or rapid opposite signals; finalDecision remains the minimum-confidence gate.
+- Liquidity heuristics live in src/lib/liquidity.ts and consume only bounded closed pixel candles; keep them informational and independent from the entry gate to preserve signal behavior.
+- Memoize candle charts and liquidity readings, cache unchanged closed-chart analysis, and debounce browser persistence without capture images to keep long sessions responsive.

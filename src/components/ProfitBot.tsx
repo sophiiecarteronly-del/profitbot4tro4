@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { analyze, finalDecision, advanceEntry, emptyEntry, ENTRY_THRESHOLD, type Analysis, type Direction } from "@/lib/engine";
 import { chartFingerprint, finishObservation, sessionAllows, type Observation, type Sample, type TradingSession } from "@/lib/trading-session";
+import { analyzeLiquidity, type LiquidityReading } from "@/lib/liquidity";
 import { ema, type Candle } from "@/lib/indicators";
 import { askGemini, type AiResult } from "@/lib/gemini";
 import { playSignal } from "@/lib/sound";
@@ -11,13 +12,14 @@ import { DEFAULT_CROP, grabFrame, readCandles, type Crop } from "@/lib/screenRea
 
 const EXP = { "1m": 1, "3m": 3, "5m": 5 } as const;
 type Exp = keyof typeof EXP;
-type Tab = "senal" | "grafico" | "ia" | "hist" | "config";
+type Tab = "senal" | "grafico" | "ia" | "hist" | "config" | "liquidez";
 type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss"; snap?: Snap };
 type Snap = { candles: Candle[]; img?: string | undefined; checks: string[] };
 
+let captureCanvas: HTMLCanvasElement | undefined;
 function snapImage(v: HTMLVideoElement | null, w = 640, q = 0.6): string | undefined {
   if (!v?.videoWidth) return undefined;
-  const cv = document.createElement("canvas"); const s = Math.min(1, w / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s;
+  const cv = (captureCanvas ??= document.createElement("canvas")); const s = Math.min(1, w / v.videoWidth); cv.width = v.videoWidth * s; cv.height = v.videoHeight * s;
   cv.getContext("2d")!.drawImage(v, 0, 0, cv.width, cv.height); return cv.toDataURL("image/jpeg", q).split(",")[1];
 }
 
@@ -27,7 +29,7 @@ function LiveView({ video, crop, on }: { video: React.RefObject<HTMLVideoElement
   useEffect(() => {
     if (!on) return;
     const draw = () => { const v = video.current, cv = ref.current; if (!v?.videoWidth || !cv) return;
-      cv.width = cv.clientWidth * 2; cv.height = (cv.width * v.videoHeight) / v.videoWidth; const g = cv.getContext("2d")!;
+      const width = Math.round(cv.clientWidth * Math.min(2, window.devicePixelRatio || 1)); const height = Math.round((width * v.videoHeight) / v.videoWidth); if (cv.width !== width || cv.height !== height) { cv.width = width; cv.height = height; } const g = cv.getContext("2d")!;
       g.drawImage(v, 0, 0, cv.width, cv.height); g.strokeStyle = "#fc3"; g.lineWidth = 3; g.setLineDash([8, 5]);
       g.strokeRect((cv.width * crop.left) / 100, (cv.height * crop.top) / 100, cv.width * (1 - (crop.left + crop.right) / 100), cv.height * (1 - (crop.top + crop.bottom) / 100)); };
     draw(); const id = setInterval(draw, 1000); return () => clearInterval(id);
@@ -40,11 +42,18 @@ const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, 
 function useLocal<T>(key: string, init: T) {
   const [v, setV] = useState<T>(init);
   useEffect(() => { try { const s = localStorage.getItem(key); if (s) setV({ ...init, ...JSON.parse(s) } as T); } catch { /* ignore */ } }, []); // eslint-disable-line
-  const set = useCallback((n: T) => { setV(n); try { localStorage.setItem(key, JSON.stringify(n)); } catch { try { localStorage.setItem(key, JSON.stringify(n, (k, v) => (k === "img" ? undefined : v))); } catch { /* storage full */ } } }, [key]);
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (pending.current) clearTimeout(pending.current); }, []);
+  const set = useCallback((n: T) => {
+    setV(n);
+    if (pending.current) clearTimeout(pending.current);
+    // Captures stay in bounded React memory; never serialize images on the reading path.
+    pending.current = setTimeout(() => { try { localStorage.setItem(key, JSON.stringify(n, (k, value) => k === "img" ? undefined : value)); } catch { /* keep working when storage is full */ } }, 250);
+  }, [key]);
   return [v, set] as const;
 }
 
-function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
+const Chart = memo(function Chart({ candles, a, liquidity }: { candles: Candle[]; a: Analysis | null; liquidity?: LiquidityReading }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const cv = ref.current; if (!cv || candles.length < 2) return;
@@ -65,6 +74,15 @@ function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
       g.strokeStyle = col; g.fillStyle = col; g.beginPath(); g.moveTo(x, y(c.h)); g.lineTo(x, y(c.l)); g.stroke();
       g.fillRect(x - cw * 0.35, Math.min(y(c.o), y(c.c)), cw * 0.7, Math.max(1, Math.abs(y(c.o) - y(c.c))));
     });
+    if (liquidity) {
+      for (const zone of liquidity.zones) {
+        const start = Math.max(0, zone.index - Math.max(0, candles.length - 60));
+        const color = zone.kind === "IFVG" ? gold : zone.direction === "COMPRA" ? up : dn;
+        g.fillStyle = color; g.globalAlpha = 0.15;
+        g.fillRect(start * cw, y(zone.high), (view.length + proj - start) * cw, Math.max(2, y(zone.low) - y(zone.high)));
+        g.globalAlpha = 1; g.font = "bold 9px Rajdhani"; g.fillText(zone.kind, start * cw + 2, Math.max(10, y(zone.high) - 2));
+      }
+    }
     const closes = candles.map((c) => c.c);
     ([[9, gold], [21, "rgba(120,200,255,.8)"]] as const).forEach(([p, col]) => {
       const e = ema(closes, p).slice(-60); g.strokeStyle = col; g.lineWidth = 1; g.beginPath();
@@ -85,9 +103,9 @@ function Chart({ candles, a }: { candles: Candle[]; a: Analysis | null }) {
       g.fillStyle = col; g.fillText(a.bias === "COMPRA" ? "▲" : a.bias === "VENTA" ? "▼" : "•", x1 + 4, y(a.target) + 3);
       g.beginPath(); g.arc(x0, y(a.price), 3.5, 0, 7); g.fillStyle = gold; g.fill();
     }
-  }, [candles, a]);
-  return <canvas ref={ref} className="pb-chart" />;
-}
+  }, [candles, a, liquidity]);
+  return <canvas ref={ref} className="pb-chart" aria-label={liquidity ? "Velas cerradas y zonas de liquidez" : "Velas leídas del gráfico compartido"} />;
+});
 
 export function ProfitBot() {
   const [cfg, setCfg] = useLocal<Cfg>("pb-cfg", DEF);
@@ -100,6 +118,8 @@ export function ProfitBot() {
   const [exp, setExp] = useState<Exp>("1m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [eng, setEng] = useState<Analysis | null>(null);
+  const closedCandles = useMemo(() => candles.slice(0, -1), [candles]);
+  const liquidity = useMemo(() => analyzeLiquidity(closedCandles), [closedCandles]);
   const [ai, setAi] = useState<AiResult | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -118,6 +138,9 @@ export function ProfitBot() {
   const [observedSeconds, setObservedSeconds] = useState(0);
   const samples = useRef<Sample[]>([]);
   const lastRead = useRef(0);
+  const lastAttempt = useRef(0);
+  const renderedFingerprint = useRef("");
+  const cachedAnalysis = useRef<{ signature: string; analysis: Analysis | null } | null>(null);
   const fingerprint = useRef("");
   const mediaStream = useRef<MediaStream | null>(null);
   const request = useRef<AbortController | null>(null);
@@ -139,7 +162,8 @@ export function ProfitBot() {
 
   const [lock, setLock] = useState({ ...emptyEntry(), confidence: 0 });
   const [now, setNow] = useState(0);
-  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
+  useEffect(() => { setNow(Date.now()); const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
+  useEffect(() => () => { mediaStream.current?.getTracks().forEach((track) => track.stop()); request.current?.abort(); }, []);
   const aiFresh = !!aiEvidence && aiEvidence.fingerprint === fingerprint.current && now - aiEvidence.at <= 20000;
   const validAi = aiFresh && ai ? ai : { direction: "ESPERAR" as Direction, confidence: 0 };
   const engineDecision = finalDecision(eng, cfg.useAi ? validAi : null, cfg.threshold);
@@ -176,17 +200,24 @@ export function ProfitBot() {
     if (!sharing) { setCandles([]); setEng(null); return; }
     const tick = () => {
       const at = Date.now();
-      if (at - lastRead.current < 1800) return;
+      if (at - lastAttempt.current < 1800) return;
+      lastAttempt.current = at;
       const v = video.current; if (!v) return;
       if (v.paused || v.readyState < 2 || !(v.srcObject as MediaStream | null)?.active) { setErr(`La pantalla de ${plat} se cortó. Tocá Reiniciar o volvé a conectar.`); setEng(null); samples.current = []; setObservedSeconds(0); return; }
       const f = grabFrame(v, cfg.crop ?? DEFAULT_CROP); if (!f) return;
       const c = readCandles(f);
       const closed = c.slice(0, -1);
       if (closed.length < 40) { setErr(`Leo ${closed.length} velas cerradas: alejá el zoom del gráfico de ${plat} o ajustá el recorte en Config (mínimo 40).`); setCandles(c); setEng(null); samples.current = []; setObservedSeconds(0); setLock((old) => ({ ...old, candidate: "ESPERAR", readings: 0, since: 0 })); return; }
-      const analysis = analyze(closed, EXP[exp], Math.max(90, cfg.threshold));
-      fingerprint.current = chartFingerprint(c);
+      const signature = chartFingerprint(c);
+      const cacheKey = `${signature}|${exp}|${cfg.threshold}`;
+      const analysis = cachedAnalysis.current?.signature === cacheKey ? cachedAnalysis.current.analysis : analyze(closed, EXP[exp], Math.max(90, cfg.threshold));
+      cachedAnalysis.current = { signature: cacheKey, analysis };
+      fingerprint.current = signature;
       lastRead.current = at;
-      setErr(""); setCandles(c); setEng(analysis); setFrames((n) => n + 1);
+      const fullSignature = c.map(({ o, h, l, c: close }) => `${o}/${h}/${l}/${close}`).join(";");
+      setErr("");
+      if (fullSignature !== renderedFingerprint.current) { renderedFingerprint.current = fullSignature; setCandles(c); }
+      setEng(analysis); setFrames((n) => n + 1);
       if ((review === "read5" || review === "read15") && analysis) {
         const previous = samples.current.at(-1);
         if (previous && at - previous.at > 4000) samples.current = [];
@@ -242,7 +273,7 @@ export function ProfitBot() {
 
   function analyzeNow() { tickRef.current(); if (cfg.useAi && cfg.keys.length) void runAi(); }
   function confirmTimeframe() {
-    request.current?.abort(); setAi(null); setAiEvidence(null); setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; lastRead.current = 0; setObservedSeconds(0);
+    request.current?.abort(); setAi(null); setAiEvidence(null); setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; lastRead.current = 0; lastAttempt.current = 0; setObservedSeconds(0);
     if (review === "need5") { setFive(null); setFifteen(null); setReview("read5"); }
     else if (review === "need15") setReview("read15");
     else if (review === "need1" && five && fifteen) {
@@ -250,7 +281,7 @@ export function ProfitBot() {
     }
   }
   function restart(clearMemory: boolean) {
-    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = ""; request.current?.abort(); request.current = null; setAiEvidence(null); lastRead.current = 0; setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; setObservedSeconds(0);
+    setAi(null); setAiBusy(false); setEng(null); setCandles([]); setErr(""); setFrames(0); lastAlert.current = ""; request.current?.abort(); request.current = null; setAiEvidence(null); lastRead.current = 0; lastAttempt.current = 0; renderedFingerprint.current = ""; cachedAnalysis.current = null; setLock({ ...emptyEntry(), confidence: 0 }); samples.current = []; setObservedSeconds(0);
     if (review === "read5") setReview("need5"); if (review === "read15") setReview("need15");
     if (clearMemory) { setHist({ items: [] }); setWhy(null); setSession(null); setFive(null); setFifteen(null); setReview("need5"); }
     else setHist({ items: hist.items.map(({ snap, ...h }) => (snap ? { ...h, snap: { candles: snap.candles.slice(-40), checks: snap.checks } } : h)).slice(0, 20) });
@@ -268,7 +299,7 @@ export function ProfitBot() {
   }
 
   function drag(e: React.PointerEvent) {
-    if (pip) return;
+    if (pip || (e.target as HTMLElement).closest("button")) return;
     const sx = e.clientX - pos.x, sy = e.clientY - pos.y;
     const mv = (ev: PointerEvent) => setPos({ x: Math.max(0, ev.clientX - sx), y: Math.max(0, ev.clientY - sy) });
     const upH = () => { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", upH); };
@@ -284,9 +315,9 @@ export function ProfitBot() {
       <video ref={video} muted playsInline hidden />
       <header className="pb-head" onPointerDown={drag}>
         <span className="pb-logo">PROFITBOT <b>4.0</b></span>
-        <span className={`pb-dot ${err ? "off" : ""}`} title={err || "En vivo"} />
-        <button className="pb-ico" onClick={() => restart(false)} title="Reiniciar el bot">⟳</button>
-        <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
+        <span className={`pb-dot ${err || !sharing ? "off" : ""}`} title={err || (sharing ? "En vivo" : "Sin pantalla conectada")} />
+        <button className="pb-ico" onClick={() => restart(false)} title="Reiniciar el bot" aria-label="Reiniciar el bot">⟳</button>
+        <button className="pb-ico" onClick={pip ? () => pip.close() : openPip} title="Ventana siempre visible" aria-label="Ventana siempre visible">{pip ? "⤡" : "⧉"}</button>
       </header>
       <div className="pb-bar">
         <button className="pb-chip" title="Cambiar plataforma" disabled={sharing} onClick={() => setCfg({ ...cfg, platform: plat === "Binomo" ? "Stockity" : "Binomo" })}>{plat}</button>
@@ -299,7 +330,7 @@ export function ProfitBot() {
           <b>{review === "live" ? `Sesión 1m · ${Math.max(0, Math.ceil(((session?.until ?? now) - now) / 60000))} min restantes` : review === "need5" ? "Revisión: cambiá el gráfico a velas de 5 minutos" : review === "need15" ? "Ahora cambiá a velas de 15 minutos" : review === "need1" ? "Volvé al gráfico con velas de 1 minuto" : `Observando velas de ${review === "read5" ? 5 : 15}m · ${observedSeconds}/30s`}</b>
           {review !== "live" && <p>Crypto IDX en {plat}. Entradas pausadas. El cambio se hace en la plataforma; el bot no puede verificar la temporalidad automáticamente.</p>}
           {(review === "need5" || review === "need15" || review === "need1") && <button className="pb-btn wide" disabled={!sharing} onClick={confirmTimeframe}>{review === "need1" ? "OK, ya volví a 1m · iniciar sesión" : `OK, ya puse velas de ${review === "need5" ? 5 : 15}m`}</button>}
-          {(review === "read5" || review === "read15") && <><p role="status">{eng ? `${eng.regime} · sesgo ${eng.bias} · ${eng.confidence}% de confluencia. ${eng.checks.filter((c) => c.name === "Bloqueo").map((c) => c.detail).join(". ")}` : "Esperando al menos 40 velas cerradas legibles…"}</p><Chart candles={candles.slice(0, -1)} a={eng} /><button className="pb-btn ghost" onClick={() => { samples.current = []; setObservedSeconds(0); setReview(review === "read5" ? "need5" : "need15"); }}>Volver a confirmar temporalidad</button></>}
+          {(review === "read5" || review === "read15") && <><p role="status">{eng ? `${eng.regime} · sesgo ${eng.bias} · ${eng.confidence}% de confluencia. ${eng.checks.filter((c) => c.name === "Bloqueo").map((c) => c.detail).join(". ")}` : "Esperando al menos 40 velas cerradas legibles…"}</p><Chart candles={closedCandles} a={eng} /><button className="pb-btn ghost" onClick={() => { samples.current = []; setObservedSeconds(0); setReview(review === "read5" ? "need5" : "need15"); }}>Volver a confirmar temporalidad</button></>}
           {five && <p>Guardado 5m: {five.analysis.bias} · {five.readings} lecturas</p>}
           {fifteen && <p>Guardado 15m: {fifteen.analysis.bias} · {fifteen.readings} lecturas</p>}
           {(five || fifteen) && <button className="pb-btn ghost" onClick={() => setShowContext(true)}>Ver contexto guardado</button>}
@@ -338,6 +369,23 @@ export function ProfitBot() {
           <p className="pb-note">Línea punteada: movimiento proyectado al vencimiento y zona de ±1 ATR. S/R: soportes y resistencias detectados.</p>
         </>}
 
+        {tab === "liquidez" && <section className="pb-liquidity" aria-label="Mesa de liquidez">
+          <div className="pb-card wait"><small className="pb-eyebrow">PRICE ACTION · CRYPTO IDX</small><b>Mesa de liquidez</b><p>Solo informativa · no cambia las entradas ni el filtro del 90%.</p></div>
+          <Chart candles={closedCandles} a={eng} liquidity={liquidity} />
+          <p className="pb-note">Zonas en escala relativa de píxeles. OB: bloque candidato · FVG: desequilibrio · IFVG: gap invertido.</p>
+          {!sharing || closedCandles.length < 40 ? <div className="pb-card wait"><b>Esperando el gráfico real</b><p>Conectá {plat} y ajustá el recorte hasta leer al menos 40 velas cerradas. No se usan precios externos.</p></div> : <>
+            <ul className="pb-list">
+              <li className="wait"><b>Toma de liquidez</b><span>{liquidity.sweep}</span></li>
+              <li className="wait"><b>Desplazamiento / inyección de capital</b><span>{liquidity.displacement}</span></li>
+              <li className="wait"><b>AMD · acumulación, manipulación, distribución</b><span>{liquidity.amd}</span></li>
+              {(["OB", "FVG", "IFVG"] as const).map((kind) => <li key={kind} className="wait"><b>{kind === "OB" ? "Order blocks" : kind === "FVG" ? "Fair value gaps" : "Inverse fair value gaps"}</b><span>{liquidity.zones.filter((z) => z.kind === kind).length} zonas candidatas vigentes en las últimas 100 velas (máximo 12 zonas visibles).</span></li>)}
+            </ul>
+            <div className="pb-card wait"><b>Escenario a observar</b><p>{liquidity.scenario}</p></div>
+          </>}
+          <p className="pb-note">Interpretaciones orientativas de velas cerradas: no hay libro de órdenes, volumen negociado ni medición de dinero real. Un patrón aislado no garantiza un resultado.</p>
+          <button className="pb-btn ghost wide" disabled={!sharing} onClick={() => tickRef.current()}>Actualizar lectura de liquidez</button>
+        </section>}
+
         {tab === "ia" && <>
           <button className="pb-btn ghost wide" onClick={share}>{sharing ? `■ Dejar de compartir ${plat}` : `◉ Compartir pantalla de ${plat}`}</button>
           <p className="pb-note">{sharing ? `La IA mira tu gráfico real de ${plat} en cada análisis.` : "Sin compartir, la IA solo usa los datos del motor."}</p>
@@ -370,8 +418,8 @@ export function ProfitBot() {
         {err && <p className="pb-err">{err}</p>}
       </main>
 
-      <nav className="pb-tabs">
-        {([["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["hist", "Historial"], ["config", "Config"]] as [Tab, string][]).map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}
+      <nav className="pb-tabs" aria-label="Paneles del bot">
+        {([["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["liquidez", "Liquidez"], ["hist", "Historial"], ["config", "Config"]] as [Tab, string][]).map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}
       </nav>
 
       {showContext && <div className="pb-modal"><div role="dialog" aria-label="Contexto de la sesión"><header><b>Contexto Crypto IDX · {plat}</b><button className="pb-ico" aria-label="Cerrar contexto" onClick={() => setShowContext(false)}>✕</button></header>{[five, fifteen].map((observation) => observation && <section key={observation.timeframe}><p>{observation.summary}</p><Chart candles={observation.candles} a={observation.analysis} /><ul className="pb-list">{observation.analysis.checks.map((check, i) => <li key={i} className="wait"><b>{check.name}</b><span>{check.detail}</span></li>)}</ul></section>)}<p className="pb-note">Capturas con escalas relativas distintas: los niveles no se comparan como precios. El contexto no garantiza resultados.</p></div></div>}

@@ -56,3 +56,10 @@ export function grabFrame(video: HTMLVideoElement, crop: Crop): ImageData | null
   g.drawImage(video, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
   return g.getImageData(0, 0, cv.width, cv.height);
 }
+
+/** Turns a rectangle dragged over the shared screen (in % of the frame) into a crop; too-small drags are ignored. */
+export function cropFromBox(b: { x0: number; y0: number; x1: number; y1: number }): Crop | null {
+  const pct = (n: number) => Math.round(Math.min(100, Math.max(0, n)));
+  const left = pct(Math.min(b.x0, b.x1)), right = 100 - pct(Math.max(b.x0, b.x1)), top = pct(Math.min(b.y0, b.y1)), bottom = 100 - pct(Math.max(b.y0, b.y1));
+  return 100 - left - right < 10 || 100 - top - bottom < 10 ? null : { left, right, top, bottom };
+}

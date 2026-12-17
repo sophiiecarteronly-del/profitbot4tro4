@@ -239,3 +239,11 @@
 .pb-win button:focus-visible { outline: 2px solid var(--pb-aero); outline-offset: -2px; }
 .pb-win > .pb-body > .pb-card { flex-shrink: 0; }
 @media (prefers-reduced-motion: reduce) { .pb-meter i { transition: none; } }
+
+.pb-stats span.hot b { color: var(--gold); }
+.pb-stats span.hot { border-color: var(--gold); }
+.pb-warn { color: var(--gold); }
+.pb-calib { cursor: crosshair; touch-action: none; }
+.pb-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.pb-cfg .pb-field { display: flex; flex-direction: column; gap: 2px; color: var(--pb-muted); font-size: 10px; letter-spacing: 0; }
+.pb-cfg .pb-field input { width: 100%; box-sizing: border-box; }

@@ -38,3 +38,4 @@ use the editor.
 - Entries use closed candles, snapshot-bound expiring Gemini confirmation, engine advanceEntry stability/cooldown, and matching session context to prevent stale or rapid opposite signals; finalDecision remains the minimum-confidence gate.
 - Liquidity heuristics live in src/lib/liquidity.ts and consume only bounded closed pixel candles; keep them informational and independent from the entry gate to preserve signal behavior.
 - Memoize candle charts and liquidity readings, cache unchanged closed-chart analysis, and debounce browser persistence without capture images to keep long sessions responsive.
+- Money management lives in src/lib/risk.ts and only advises (stake, daily goal/stop alerts, stats); it never blocks or enables entries, because the engine blockers and finalDecision own that.

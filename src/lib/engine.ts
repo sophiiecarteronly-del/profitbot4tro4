@@ -19,6 +19,12 @@ export type Analysis = {
 
 export const ENTRY_THRESHOLD = 90;
 
+/** Erratic market: at least 4 of the last 5 closed candles are indecision candles (tiny body, mostly wick). */
+export function isChoppy(c: Candle[]): boolean {
+  if (c.length < 5) return false;
+  return c.slice(-5).filter((x) => Math.abs(x.c - x.o) / (x.h - x.l || 1e-9) < 0.2).length >= 4;
+}
+
 /** Confluence engine: every filter votes; an entry needs ≥ threshold of the total weight on one side and no hard blocker. */
 export function analyze(c: Candle[], expiryCandles = 1, threshold = ENTRY_THRESHOLD): Analysis | null {
   if (c.length < 40) return null;
@@ -61,6 +67,7 @@ export function analyze(c: Candle[], expiryCandles = 1, threshold = ENTRY_THRESH
   if (bias === "COMPRA" && lv.resistance && lv.resistance - price < room) blockers.push("Resistencia demasiado cerca");
   if (bias === "VENTA" && lv.support && price - lv.support < room) blockers.push("Soporte demasiado cerca");
   if ((bias === "COMPRA" && rv >= 78) || (bias === "VENTA" && rv <= 22)) blockers.push("Movimiento agotado (RSI extremo)");
+  if (isChoppy(c)) blockers.push("Mercado errático: velas de indecisión seguidas (doji), esperando volumen");
   blockers.forEach((b) => add("Bloqueo", 0, 0, b));
   if (blockers.length) confidence = Math.min(confidence, threshold - 1);
 

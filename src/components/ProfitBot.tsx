@@ -5,14 +5,17 @@ import { chartFingerprint, finishObservation, sessionAllows, type Observation, t
 import { analyzeLiquidity, type LiquidityReading } from "@/lib/liquidity";
 import { ema, type Candle } from "@/lib/indicators";
 import { askGemini, type AiResult } from "@/lib/gemini";
-import { playSignal } from "@/lib/sound";
+import { playSignal, playTick, speak } from "@/lib/sound";
+import { riskStatus, sessionPnl, sessionStats, stakeFor, todayTrades } from "@/lib/risk";
 import { explainSignal } from "@/lib/explain.functions";
 import { useServerFn } from "@tanstack/react-start";
-import { DEFAULT_CROP, grabFrame, readCandles, type Crop } from "@/lib/screenReader";
+import { cropFromBox, DEFAULT_CROP, grabFrame, readCandles, type Crop } from "@/lib/screenReader";
 
 const EXP = { "1m": 1, "3m": 3, "5m": 5 } as const;
 type Exp = keyof typeof EXP;
 type Tab = "senal" | "grafico" | "ia" | "hist" | "config" | "liquidez";
+const TABS: [Tab, string][] = [["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["liquidez", "Liquidez"], ["hist", "Historial"], ["config", "Config"]];
+const money = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("es-AR", { maximumFractionDigits: 2 })}`;
 type Hist = { t: number; pair: string; exp: Exp; dir: Direction; conf: number; price: number; res?: "win" | "loss"; snap?: Snap };
 type Snap = { candles: Candle[]; img?: string | undefined; checks: string[] };
 
@@ -24,20 +27,29 @@ function snapImage(v: HTMLVideoElement | null, w = 640, q = 0.6): string | undef
 }
 
 /** Shows the real shared Binomo screen and the area the reader uses. */
-function LiveView({ video, crop, on }: { video: React.RefObject<HTMLVideoElement | null>; crop: Crop; on: boolean }) {
+function LiveView({ video, crop, on, onCrop }: { video: React.RefObject<HTMLVideoElement | null>; crop: Crop; on: boolean; onCrop?: (c: Crop) => void }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const box = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const redraw = useRef(() => {});
+  const at = (e: React.PointerEvent<HTMLCanvasElement>) => { const r = e.currentTarget.getBoundingClientRect(); return { x: ((e.clientX - r.left) / r.width) * 100, y: ((e.clientY - r.top) / r.height) * 100 }; };
   useEffect(() => {
     if (!on) return;
     const draw = () => { const v = video.current, cv = ref.current; if (!v?.videoWidth || !cv) return;
       const width = Math.round(cv.clientWidth * Math.min(2, window.devicePixelRatio || 1)); const height = Math.round((width * v.videoHeight) / v.videoWidth); if (cv.width !== width || cv.height !== height) { cv.width = width; cv.height = height; } const g = cv.getContext("2d")!;
       g.drawImage(v, 0, 0, cv.width, cv.height); g.strokeStyle = "#fc3"; g.lineWidth = 3; g.setLineDash([8, 5]);
-      g.strokeRect((cv.width * crop.left) / 100, (cv.height * crop.top) / 100, cv.width * (1 - (crop.left + crop.right) / 100), cv.height * (1 - (crop.top + crop.bottom) / 100)); };
-    draw(); const id = setInterval(draw, 1000); return () => clearInterval(id);
+      const c = (box.current && cropFromBox(box.current)) || crop;
+      g.strokeRect((cv.width * c.left) / 100, (cv.height * c.top) / 100, cv.width * (1 - (c.left + c.right) / 100), cv.height * (1 - (c.top + c.bottom) / 100)); };
+    redraw.current = draw; draw(); const id = setInterval(draw, 1000); return () => clearInterval(id);
   }, [on, crop, video]);
-  return on ? <canvas ref={ref} className="pb-live" title="Tu pantalla de Binomo en vivo. El recuadro dorado es lo que lee el bot." /> : null;
+  if (!on) return null;
+  if (!onCrop) return <canvas ref={ref} className="pb-live" title="Tu pantalla de Binomo en vivo. El recuadro dorado es lo que lee el bot." />;
+  return <canvas ref={ref} className="pb-live pb-calib" aria-label="Calibrador: arrastrá para marcar el área de velas" title="Arrastrá con el mouse sobre las velas para marcar lo que lee el bot."
+    onPointerDown={(e) => { const p = at(e); box.current = { x0: p.x, y0: p.y, x1: p.x, y1: p.y }; e.currentTarget.setPointerCapture(e.pointerId); }}
+    onPointerMove={(e) => { if (!box.current) return; const p = at(e); box.current = { ...box.current, x1: p.x, y1: p.y }; redraw.current(); }}
+    onPointerUp={() => { const b = box.current; box.current = null; const next = b && cropFromBox(b); if (next) onCrop(next); else redraw.current(); }} />;
 }
-type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; threshold: number; crop: Crop; platform: "Binomo" | "Stockity" };
-const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP, platform: "Binomo" };
+type Cfg = { keys: string[]; active: number; model: string; useAi: boolean; sound: boolean; voice: boolean; candleBeep: boolean; threshold: number; crop: Crop; platform: "Binomo" | "Stockity"; balance: number; riskPct: number; goalPct: number; stopPct: number; payout: number };
+const DEF: Cfg = { keys: [], active: 0, model: "gemini-2.5-flash", useAi: true, sound: true, voice: true, candleBeep: true, threshold: ENTRY_THRESHOLD, crop: DEFAULT_CROP, platform: "Binomo", balance: 0, riskPct: 2, goalPct: 10, stopPct: 6, payout: 80 };
 
 function useLocal<T>(key: string, init: T) {
   const [v, setV] = useState<T>(init);
@@ -262,7 +274,7 @@ export function ProfitBot() {
     if (decision === "ESPERAR" || !eng) return;
     const key = `${decision}-${lock.until}`;
     if (lastAlert.current === key) return; lastAlert.current = key;
-    if (cfg.sound) playSignal(decision);
+    if (cfg.sound) { playSignal(decision); if (cfg.voice) speak(decision === "COMPRA" ? "Compra confirmada" : "Venta confirmada"); }
     setHist({ items: [{ t: Date.now(), pair, exp, dir: decision, conf: lock.confidence, price: eng.price, snap: { candles: candles.slice(-60), img: snapImage(video.current, 480, 0.5), checks: eng.checks.map((c) => `${c.name}: ${c.detail}`) } }, ...hist.items.map((h, k) => (k >= 9 && h.snap?.img ? { ...h, snap: { candles: h.snap.candles, checks: h.snap.checks } } : h))].slice(0, 40) });
   }, [decision, lock.until]); // eslint-disable-line
 
@@ -288,6 +300,38 @@ export function ProfitBot() {
     setRunId((n) => n + 1);
   }
 
+  function exportCsv() {
+    const rows = [["fecha", "hora", "par", "vencimiento", "direccion", "confluencia", "resultado"], ...hist.items.map((h) => [new Date(h.t).toLocaleDateString("es-AR"), new Date(h.t).toLocaleTimeString("es-AR"), h.pair, h.exp, h.dir, `${h.conf}%`, h.res === "win" ? "ganada" : h.res === "loss" ? "perdida" : "sin marcar"])];
+    const url = URL.createObjectURL(new Blob(["\ufeff" + rows.map((r) => r.join(";")).join("\n")], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a"); link.href = url; link.download = `profitbot-${new Date().toISOString().slice(0, 10)}.csv`; link.click(); URL.revokeObjectURL(url);
+  }
+
+  // Keyboard shortcuts, also inside the floating window; typing in a field never triggers them.
+  const hotkeys = useRef<(e: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    hotkeys.current = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || (e.target as HTMLElement | null)?.closest?.("input,textarea,select")) return;
+      const k = e.key.toLowerCase(), panel = TABS[Number(k) - 1];
+      if (k === " ") { e.preventDefault(); if (sharing && !aiBusy) analyzeNow(); }
+      else if (panel) setTab(panel[0]);
+      else if (k === "m") setCfg({ ...cfg, sound: !cfg.sound });
+      else if (k === "r") restart(false);
+    };
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => hotkeys.current(e), targets = pip ? [window, pip] : [window];
+    targets.forEach((t) => t.addEventListener("keydown", onKey));
+    return () => targets.forEach((t) => t.removeEventListener("keydown", onKey));
+  }, [pip]);
+
+  // Candle close by the device clock: Binomo/Stockity 1m candles close on the minute.
+  const candleLeft = now ? 60 - new Date(now).getSeconds() : 60;
+  const lastTick = useRef(0);
+  useEffect(() => {
+    const minute = Math.floor(now / 60000);
+    if (cfg.sound && cfg.candleBeep && sharing && review === "live" && candleLeft <= 5 && lastTick.current !== minute) { lastTick.current = minute; playTick(); }
+  }, [now]); // eslint-disable-line
+
   async function openPip() {
     const dpip = (window as unknown as { documentPictureInPicture?: { requestWindow: (o: object) => Promise<Window> } }).documentPictureInPicture;
     if (!dpip) { setErr("Tu navegador no soporta ventana siempre visible (usá Chrome o Edge)"); return; }
@@ -308,6 +352,9 @@ export function ProfitBot() {
 
   const wins = hist.items.filter((h) => h.res === "win").length, losses = hist.items.filter((h) => h.res === "loss").length;
   const shownConf = decision !== "ESPERAR" ? lock.confidence : eng ? (cfg.useAi ? Math.min(eng.confidence, validAi.confidence) : eng.confidence) : 0;
+  const today = todayTrades(hist.items, now), stats = sessionStats(today);
+  const stake = stakeFor(cfg.balance, cfg.riskPct), pnl = sessionPnl(today, stake, cfg.payout), risk = riskStatus(pnl, cfg.balance, cfg.goalPct, cfg.stopPct);
+  const blocks = eng?.checks.filter((c) => c.name === "Bloqueo").map((c) => c.detail) ?? [];
   const dirCls = decision === "COMPRA" ? "bull" : decision === "VENTA" ? "bear" : "wait";
 
   const win = (
@@ -326,6 +373,7 @@ export function ProfitBot() {
       </div>
 
       <main className="pb-body">
+        {risk !== "ok" && <div className={`pb-card ${risk === "meta" ? "bull" : "bear"}`} role="alert"><b>{risk === "meta" ? "Meta diaria alcanzada" : "Límite de pérdida alcanzado"} · {money(pnl)}</b><p>{risk === "meta" ? "Llegaste a tu meta de hoy: conviene cerrar la sesión y proteger la ganancia." : "Tocaste tu límite de hoy: conviene cerrar la sesión y no intentar recuperar."}</p></div>}
         <section className="pb-card wait" aria-label="Revisión de temporalidades">
           <b>{review === "live" ? `Sesión 1m · ${Math.max(0, Math.ceil(((session?.until ?? now) - now) / 60000))} min restantes` : review === "need5" ? "Revisión: cambiá el gráfico a velas de 5 minutos" : review === "need15" ? "Ahora cambiá a velas de 15 minutos" : review === "need1" ? "Volvé al gráfico con velas de 1 minuto" : `Observando velas de ${review === "read5" ? 5 : 15}m · ${observedSeconds}/30s`}</b>
           {review !== "live" && <p>Crypto IDX en {plat}. Entradas pausadas. El cambio se hace en la plataforma; el bot no puede verificar la temporalidad automáticamente.</p>}
@@ -350,6 +398,8 @@ export function ProfitBot() {
             </div>
             <div className="pb-ring" style={{ ["--p" as string]: shownConf }}><span>{shownConf}%</span></div>
           </div>
+          {blocks.length > 0 && <p className="pb-note pb-warn" role="status">Entradas frenadas: {blocks.join(" · ")}</p>}
+          <div className="pb-stats"><span className={candleLeft <= 5 ? "hot" : ""}>Cierre vela 1m<b>{candleLeft}s</b></span><span>Monto sugerido<b>{stake ? money(stake) : "—"}</b></span><span>Resultado hoy<b>{money(pnl)}</b></span></div>
           <p className="pb-note">Confluencia, no probabilidad garantizada. Una entrada por vencimiento; pausa de 60s antes de otra.</p>
           <div className="pb-meter"><i style={{ width: `${shownConf}%` }} /><em style={{ left: `${cfg.threshold}%` }} /></div>
           <div className="pb-row">
@@ -392,11 +442,16 @@ export function ProfitBot() {
           {ai ? <div className={`pb-card ${ai.direction === "COMPRA" ? "bull" : ai.direction === "VENTA" ? "bear" : "wait"}`}><b>Gemini: {ai.direction} · {ai.confidence}%</b><p>{ai.reasoning}</p></div> : <p className="pb-note">{cfg.keys.length ? "La IA se consulta sola cuando el motor llega al 90%, o con el botón Analizar." : "Agregá tu clave de Google en Configuración."}</p>}
         </>}
 
-        {tab === "hist" && <ul className="pb-list">{hist.items.length === 0 && <li className="wait"><span>Todavía no hubo entradas ≥ {cfg.threshold}%.</span></li>}
+        {tab === "hist" && <>
+          <div className="pb-stats"><span>Aciertos hoy<b>{stats.winrate}%</b></span><span>Racha<b>{stats.streak > 0 ? `${stats.streak} ✓` : stats.streak < 0 ? `${-stats.streak} ✗` : "—"}</b></span><span>Mejor horario<b>{stats.bestHour == null ? "—" : `${stats.bestHour}:00`}</b></span><span>Ganadas<b>{stats.wins}</b></span><span>Perdidas<b>{stats.losses}</b></span><span>Resultado hoy<b>{money(pnl)}</b></span></div>
+          <p className="pb-note">Marcá ✓ o ✗ en cada entrada para que cuente. {cfg.balance > 0 ? `Monto por operación ${money(stake)} con pago del ${cfg.payout}%.` : "Cargá tu saldo en Config para ver el resultado en plata."}</p>
+          <div className="pb-row"><button className="pb-btn ghost" disabled={!hist.items.length} onClick={exportCsv}>⭳ Exportar historial</button><button className="pb-btn ghost" disabled={!hist.items.length} onClick={() => { if (confirm("¿Cerrar la jornada y vaciar el historial?")) setHist({ items: [] }); }}>Nueva jornada</button></div>
+          <ul className="pb-list">{hist.items.length === 0 && <li className="wait"><span>Todavía no hubo entradas ≥ {cfg.threshold}%.</span></li>}
           {hist.items.map((h, i) => <li key={h.t} className={h.dir === "COMPRA" ? "bull" : "bear"}><b>{h.dir} {h.pair} {h.exp} · {h.conf}%</b><span>{new Date(h.t).toLocaleTimeString()}
             <button className={`pb-mini ${h.res === "win" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "win" }; setHist({ items: it }); }}>✓</button>
             <button className={`pb-mini ${h.res === "loss" ? "on" : ""}`} onClick={() => { const it = [...hist.items]; it[i] = { ...h, res: "loss" }; setHist({ items: it }); }}>✗</button>
-            <button className="pb-mini" title="Explicar con IA" onClick={() => void askWhy(h)}>?</button></span></li>)}</ul>}
+            <button className="pb-mini" title="Explicar con IA" onClick={() => void askWhy(h)}>?</button></span></li>)}</ul>
+        </>}
 
         {tab === "config" && <div className="pb-cfg">
           <label>Claves API de Google (Gemini)</label>
@@ -407,19 +462,28 @@ export function ProfitBot() {
             <button className="pb-btn" onClick={() => { if (keyDraft.trim()) { setCfg({ ...cfg, keys: [...cfg.keys, keyDraft.trim()] }); setKeyDraft(""); } }}>Agregar</button></div>
           <p className="pb-note">Si una cuenta se queda sin crédito, el bot pasa sola a la siguiente. Las claves quedan guardadas solo en este navegador.</p>
           <label>Recorte del gráfico de {plat} (%)</label>
+          <LiveView video={video} crop={cfg.crop ?? DEFAULT_CROP} on={sharing} onCrop={(c) => setCfg({ ...cfg, crop: c })} />
+          <p className="pb-note">{sharing ? "Arrastrá con el mouse sobre las velas para marcar el área. Cambiar el recorte reinicia la revisión de 5m y 15m." : `Conectá ${plat} para marcar el área con el mouse, o usá los números.`}</p>
           <div className="pb-row">{(["left", "right", "top", "bottom"] as const).map((k) => <input key={k} type="number" min={0} max={45} title={k} value={(cfg.crop ?? DEFAULT_CROP)[k]} onChange={(e) => setCfg({ ...cfg, crop: { ...(cfg.crop ?? DEFAULT_CROP), [k]: +e.target.value } })} />)}</div>
           <p className="pb-note">Izq · Der · Arriba · Abajo. Recortá para que solo queden las velas (sin botones Arriba/Abajo ni la escala de precios).</p>
           <label>Modelo</label><input value={cfg.model} onChange={(e) => setCfg({ ...cfg, model: e.target.value })} />
           <label>Seguridad mínima para entrar: {cfg.threshold}%</label><input type="range" min={90} max={99} value={cfg.threshold} onChange={(e) => setCfg({ ...cfg, threshold: Math.max(90, +e.target.value) })} />
           <label className="pb-check"><input type="checkbox" checked={cfg.useAi} onChange={(e) => setCfg({ ...cfg, useAi: e.target.checked })} /> Exigir confirmación de la IA</label>
           <label className="pb-check"><input type="checkbox" checked={cfg.sound} onChange={(e) => setCfg({ ...cfg, sound: e.target.checked })} /> Sonido en COMPRA y VENTA</label>
-          <div className="pb-row"><button className="pb-btn ghost" onClick={() => playSignal("COMPRA")}>Probar ▲</button><button className="pb-btn ghost" onClick={() => playSignal("VENTA")}>Probar ▼</button></div>
+          <label className="pb-check"><input type="checkbox" checked={cfg.voice} onChange={(e) => setCfg({ ...cfg, voice: e.target.checked })} /> Voz: "Compra / Venta confirmada"</label>
+          <label className="pb-check"><input type="checkbox" checked={cfg.candleBeep} onChange={(e) => setCfg({ ...cfg, candleBeep: e.target.checked })} /> Aviso 5s antes del cierre de vela</label>
+          <div className="pb-row"><button className="pb-btn ghost" onClick={() => playSignal("COMPRA")}>Probar ▲</button><button className="pb-btn ghost" onClick={() => playSignal("VENTA")}>Probar ▼</button><button className="pb-btn ghost" onClick={() => speak("Compra confirmada")}>Probar voz</button></div>
+          <label>Gestión de capital</label>
+          <div className="pb-grid2">{([["balance", "Saldo ($)"], ["riskPct", "Riesgo por operación (%)"], ["goalPct", "Meta diaria (%)"], ["stopPct", "Límite de pérdida (%)"], ["payout", "Pago de la plataforma (%)"]] as const).map(([k, l]) => <label key={k} className="pb-field">{l}<input type="number" min={0} value={cfg[k]} onChange={(e) => setCfg({ ...cfg, [k]: Math.max(0, +e.target.value || 0) })} /></label>)}</div>
+          <p className="pb-note">{cfg.balance > 0 ? `Monto sugerido ${money(stake)} · meta ${money((cfg.balance * cfg.goalPct) / 100)} · límite ${money(-(cfg.balance * cfg.stopPct) / 100)}. Solo avisa: no cambia las entradas.` : "Cargá tu saldo para ver el monto sugerido y los avisos de meta y límite."}</p>
+          <label>Atajos de teclado</label>
+          <p className="pb-note">Espacio: analizar ahora · 1 a 6: paneles · M: sonido · R: reiniciar. No actúan mientras escribís en un campo.</p>
         </div>}
         {err && <p className="pb-err">{err}</p>}
       </main>
 
       <nav className="pb-tabs" aria-label="Paneles del bot">
-        {([["senal", "Señal"], ["grafico", "Análisis"], ["ia", "IA"], ["liquidez", "Liquidez"], ["hist", "Historial"], ["config", "Config"]] as [Tab, string][]).map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}
+        {TABS.map(([k, l], i) => <button key={k} className={tab === k ? "on" : ""} title={`Atajo: ${i + 1}`} onClick={() => setTab(k)}>{l}</button>)}
       </nav>
 
       {showContext && <div className="pb-modal"><div role="dialog" aria-label="Contexto de la sesión"><header><b>Contexto Crypto IDX · {plat}</b><button className="pb-ico" aria-label="Cerrar contexto" onClick={() => setShowContext(false)}>✕</button></header>{[five, fifteen].map((observation) => observation && <section key={observation.timeframe}><p>{observation.summary}</p><Chart candles={observation.candles} a={observation.analysis} /><ul className="pb-list">{observation.analysis.checks.map((check, i) => <li key={i} className="wait"><b>{check.name}</b><span>{check.detail}</span></li>)}</ul></section>)}<p className="pb-note">Capturas con escalas relativas distintas: los niveles no se comparan como precios. El contexto no garantiza resultados.</p></div></div>}

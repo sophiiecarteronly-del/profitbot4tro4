@@ -14,3 +14,23 @@ export function playSignal(dir: "COMPRA" | "VENTA") {
     o.start(t); o.stop(t + 0.12);
   });
 }
+
+/** Soft tick for the last seconds of the candle. */
+export function playTick() {
+  ctx ??= new AudioContext();
+  const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime;
+  o.type = "sine"; o.frequency.value = 880;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.08, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+  o.connect(g).connect(ctx.destination);
+  o.start(t); o.stop(t + 0.1);
+}
+
+/** Spoken alert with the browser's own voice; silent where the browser has none. */
+export function speak(text: string) {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "es-AR"; u.rate = 1.05;
+  window.speechSynthesis.cancel(); window.speechSynthesis.speak(u);
+}

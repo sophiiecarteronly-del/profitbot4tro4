@@ -16,8 +16,8 @@ describe("90% entry gate", () => {
 });
 
 describe("escudo anti-dojis", () => {
-  const trend = Array.from({ length: 60 }, (_, i) => ({ o: 100 + i, c: 101 + i, h: 101.2 + i, l: 99.8 + i }));
-  const doji = (p: number) => ({ o: p, c: p + 0.05, h: p + 1, l: p - 1 });
+  const trend = Array.from({ length: 60 }, (_, i) => ({ t: i, v: 0, o: 100 + i, c: 101 + i, h: 101.2 + i, l: 99.8 + i }));
+  const doji = (p: number) => ({ t: 0, v: 0, o: p, c: p + 0.05, h: p + 1, l: p - 1 });
   it("detecta 4 de 5 velas de indecisión", () => expect(isChoppy([...trend, doji(161), doji(161), trend[59]!, doji(161), doji(161)])).toBe(true));
   it("no frena un mercado con velas de cuerpo", () => expect(isChoppy([...trend, doji(161), doji(161)])).toBe(false));
   it("bloquea la entrada cuando el mercado está errático", () => {
